@@ -167,13 +167,6 @@ declare global {
     // Global namespace modules
     interface Window {
         ai: any;
-        IdleDetector?: {
-            new(): EventTarget & {
-                readonly screenState: 'locked' | 'unlocked' | null;
-                start(options: { signal: AbortSignal }): Promise<void>;
-            };
-            requestPermission(): Promise<PermissionState>;
-        };
         documentPictureInPicture?: {
             readonly window: Window | null;
             requestWindow(options: { width: number; height: number }): Promise<Window>;

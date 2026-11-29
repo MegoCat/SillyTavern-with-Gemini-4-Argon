@@ -22,7 +22,7 @@ test.beforeEach(async ({ page }) => {
     await page.route('**/api/settings/save', route => route.fulfill({ json: { ok: true } }));
 });
 
-test('keeps the same document PiP window across foreground returns, including a late grant', async ({ page }) => {
+test('coalesces tab and media requests and closes a window granted after returning', async ({ page }) => {
     await page.addInitScript(() => {
         const pip = {
             window: null,
@@ -55,17 +55,17 @@ test('keeps the same document PiP window across foreground returns, including a 
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
     await setHidden(page, false);
     await page.evaluate(() => window.documentPictureInPicture.grant());
-    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.title)).toBe('SillyTavern');
+    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
 
     await setHidden(page, true);
-    await setHidden(page, false);
-    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
+    await page.evaluate(() => window.documentPictureInPicture.grant());
     expect(await page.evaluate(() => window.documentPictureInPicture.window.document.title)).toBe('SillyTavern');
+    await setHidden(page, false);
+    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
 
     await page.evaluate(() => document.getElementById('background_pip_auto').click());
-    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
     await setHidden(page, true);
-    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
+    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(2);
     expect(await page.evaluate(() => navigator.mediaSession.enter)).toBeNull();
 
     await setHidden(page, false);
@@ -104,20 +104,18 @@ test('a foreground click reopens document PiP while the browser still reports th
     await setHidden(page, true);
     await setHidden(page, false);
     const oldWindow = await page.evaluateHandle(() => window.documentPictureInPicture.window);
-    expect(await oldWindow.evaluate(win => win.closed)).toBe(false);
-    await oldWindow.evaluate(win => win.close());
+    expect(await oldWindow.evaluate(win => win.closed)).toBe(true);
     await button.click();
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(2);
     await oldWindow.evaluate(win => win.dispatchEvent(new Event('pagehide')));
     await setHidden(page, true);
     await setHidden(page, false);
-    expect(await page.evaluate(() => window.documentPictureInPicture.window.closed)).toBe(false);
-    await page.evaluate(() => window.documentPictureInPicture.window.close());
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.closed)).toBe(true);
     await button.click();
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(3);
 });
 
-test('a manual video window stays open and playing on return after an automatic request was denied', async ({ page }) => {
+test('a denied background video request can be opened by a click, and pauses on return', async ({ page }) => {
     await page.addInitScript(() => {
         localStorage.setItem('language', 'zh-cn');
         let active = null;
@@ -146,15 +144,16 @@ test('a manual video window stays open and playing on return after an automatic 
     expect(await video.evaluate(el => document.pictureInPictureElement === el)).toBe(true);
     await setHidden(page, true);
     await setHidden(page, false);
+    await setHidden(page, true);
+    await page.evaluate(() => window.finishVideoExit());
     await expect.poll(() => video.evaluate(el => document.pictureInPictureElement === el && !el.paused)).toBe(true);
-    expect(await page.evaluate(() => typeof window.finishVideoExit)).toBe('undefined');
-    await page.locator('#background_pip_auto').uncheck();
+    await setHidden(page, false);
     await page.evaluate(() => window.finishVideoExit());
     expect(await video.evaluate(el => el.paused && !document.pictureInPictureElement)).toBe(true);
 });
 
 for (const { api, requestsBeforeExit } of [{ api: 'standard', requestsBeforeExit: 2 }, { api: 'webkit', requestsBeforeExit: 1 }]) {
-    test(`reopens ${api} video PiP across a delayed exit after disabling the setting`, async ({ page }) => {
+    test(`reopens ${api} video PiP across a delayed exit on return`, async ({ page }) => {
         await page.addInitScript(api => {
             let active = null;
             const state = { opens: 0, finishExit: null };
@@ -197,7 +196,8 @@ for (const { api, requestsBeforeExit } of [{ api: 'standard', requestsBeforeExit
         const button = page.locator('#background_pip_open');
         await button.click();
         await expect.poll(() => page.evaluate(() => window.pipTest.opens)).toBe(1);
-        await page.locator('#background_pip_auto').uncheck();
+        await setHidden(page, true);
+        await setHidden(page, false);
         await button.click();
         expect(await page.evaluate(() => window.pipTest.opens)).toBe(requestsBeforeExit);
         await page.evaluate(() => window.pipTest.finishExit());
@@ -205,52 +205,6 @@ for (const { api, requestsBeforeExit } of [{ api: 'standard', requestsBeforeExit
         await expect.poll(() => page.locator('video[src="/img/picture-in-picture.mp4"]').evaluate(el => el.paused)).toBe(false);
     });
 }
-
-test('another tap starts a new video PiP session even when Chrome still reports the previous player', async ({ page }) => {
-    await page.addInitScript(() => {
-        let active = null;
-        const opened = [];
-        const exits = [];
-        const state = { visible: false, opened, finishExits() { exits.splice(0).forEach(finish => finish()); } };
-        Object.defineProperty(window, 'documentPictureInPicture', { value: undefined });
-        Object.defineProperty(document, 'pictureInPictureEnabled', { value: true });
-        Object.defineProperty(document, 'pictureInPictureElement', { get: () => active });
-        HTMLVideoElement.prototype.requestPictureInPicture = async function () {
-            // A request for the same player returns its existing PiP window.
-            if (active !== this) {
-                opened.push(this);
-                state.visible = true;
-            }
-            active = this;
-        };
-        document.exitPictureInPicture = () => new Promise(resolve => {
-            const leaving = active;
-            exits.push(() => {
-                if (active === leaving) active = null;
-                leaving.dispatchEvent(new Event('leavepictureinpicture'));
-                resolve();
-            });
-        });
-        window.pipTest = state;
-    });
-    await openSettingsDrawer(page, '#user-settings-button');
-    const button = page.locator('#background_pip_open');
-    await button.click();
-    await expect.poll(() => page.evaluate(() => window.pipTest.opened.length)).toBe(1);
-    for (const count of [2, 3]) {
-        await setHidden(page, true);
-        await setHidden(page, false);
-        expect(await page.evaluate(() => window.pipTest.visible)).toBe(true);
-        // Android has dismissed its native window but the DOM still points to the old player.
-        await page.evaluate(() => { window.pipTest.visible = false; });
-        await button.click();
-        await expect.poll(() => page.evaluate(() => window.pipTest.opened.length)).toBe(count);
-        await page.evaluate(() => window.pipTest.finishExits());
-        expect(await page.evaluate(() => window.pipTest.visible)).toBe(true);
-        expect(await page.evaluate(() => document.pictureInPictureElement === window.pipTest.opened.at(-1))).toBe(true);
-        expect(await page.evaluate(() => window.pipTest.opened.slice(0, -1).every(video => video.paused && !video.isConnected))).toBe(true);
-    }
-});
 
 for (const { secure, reason } of [
     { secure: true, reason: 'Picture-in-Picture is unavailable in this browser or is disabled for this site.' },
@@ -278,42 +232,21 @@ for (const { secure, reason } of [
     });
 }
 
-async function installLockTestVideo(page) {
+test('opens PiP from the mobile wand menu without disturbing a draft', async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
     await page.addInitScript(() => {
+        localStorage.setItem('language', 'zh-cn');
         let active = null;
-        const state = {
-            visible: false, block: false, requests: 0, exits: 0,
-            dismiss() {
-                const previous = active;
-                active = null;
-                this.visible = false;
-                previous?.dispatchEvent(new Event('leavepictureinpicture'));
-            },
-        };
-        window.lockPip = state;
+        window.pipRequests = 0;
         Object.defineProperty(window, 'documentPictureInPicture', { value: undefined });
         Object.defineProperty(document, 'pictureInPictureEnabled', { value: true });
         Object.defineProperty(document, 'pictureInPictureElement', { get: () => active });
         HTMLVideoElement.prototype.requestPictureInPicture = async function () {
-            state.requests++;
-            if (state.block) throw new DOMException('Click required', 'NotAllowedError');
-            if (this === active) return;
-            const previous = active;
+            window.pipRequests++;
+            if (window.pipRequests === 1) throw new DOMException('Click required', 'NotAllowedError');
             active = this;
-            state.visible = true;
-            previous?.dispatchEvent(new Event('leavepictureinpicture'));
-        };
-        document.exitPictureInPicture = async () => {
-            state.exits++;
-            state.dismiss();
         };
     });
-}
-
-test('opens PiP from the mobile wand menu without disturbing a draft', async ({ page }) => {
-    await page.setViewportSize({ width: 360, height: 740 });
-    await page.addInitScript(() => localStorage.setItem('language', 'zh-cn'));
-    await installLockTestVideo(page);
     await testSetup.awaitST({ page });
     const wand = page.locator('#extensionsMenuButton');
     const menu = page.locator('#extensionsMenu');
@@ -323,159 +256,18 @@ test('opens PiP from the mobile wand menu without disturbing a draft', async ({ 
     await expect(page.locator('#background_pip_open')).toBeHidden();
     const input = page.locator('#send_textarea');
     await input.fill('未发送的草稿');
-    await page.evaluate(() => { window.lockPip.block = true; });
     await wand.click();
     await expect(menu.locator(':scope > :first-child').getByRole('button')).toHaveAccessibleName('画中画');
     await expect(wandItem).toBeInViewport();
     await wandItem.click();
     await expect(menu).toBeHidden();
     await expect(page.locator('.toast-warning')).toContainText('画中画打开失败');
-    await page.evaluate(() => { window.lockPip.block = false; });
     await wand.click();
     await wandItem.click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
+    await expect.poll(() => page.evaluate(() => Boolean(document.pictureInPictureElement))).toBe(true);
     await expect(menu).toBeHidden();
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(2);
+    expect(await page.evaluate(() => window.pipRequests)).toBe(2);
     await expect(input).toHaveValue('未发送的草稿');
-});
-
-test('restores video PiP after repeated Chrome screen locks while the tab stays hidden', async ({ page, context }) => {
-    await installLockTestVideo(page);
-    const cdp = await context.newCDPSession(page);
-    async function lockScreen(locked) {
-        await cdp.send('Emulation.setIdleOverride', { isUserActive: true, isScreenUnlocked: !locked });
-        await expect.poll(() => page.evaluate(() => window.pipDetector?.screenState)).toBe(locked ? 'locked' : 'unlocked');
-    }
-    await page.addInitScript(() => {
-        const Detector = window.IdleDetector;
-        window.IdleDetector = class extends Detector {
-            constructor() {
-                super();
-                window.pipDetector = this;
-            }
-        };
-    });
-    await openSettingsDrawer(page, '#user-settings-button');
-    const { targetInfo } = await cdp.send('Target.getTargetInfo');
-    await cdp.send('Browser.setPermission', {
-        permission: { name: 'idle-detection' }, setting: 'granted',
-        origin: new URL(page.url()).origin, browserContextId: targetInfo.browserContextId,
-    });
-    await page.locator('#background_pip_unlock').check();
-    await lockScreen(false);
-    await page.locator('#background_pip_auto').uncheck();
-    await page.locator('#background_pip_open').click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-    await setHidden(page, true);
-
-    async function expectRestored(requests) {
-        await lockScreen(false);
-        await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-        expect(await page.evaluate(() => window.lockPip.requests)).toBe(requests);
-        expect(await page.evaluate(() => window.lockPip.exits)).toBe(0);
-        await expect(page.locator('video[src="/img/picture-in-picture.mp4"]')).toHaveCount(1);
-    }
-    // On the first two cycles Chrome's DOM still points at the old video.
-    for (const requests of [2, 3]) {
-        await lockScreen(true);
-        await page.evaluate(() => { window.lockPip.visible = false; });
-        await expectRestored(requests);
-    }
-    // When both events are delivered, either can arrive first.
-    await lockScreen(true);
-    await page.evaluate(() => window.lockPip.dismiss());
-    await expectRestored(4);
-    await page.evaluate(() => window.lockPip.dismiss());
-    await lockScreen(true);
-    await expectRestored(5);
-    await setHidden(page, false);
-    await page.evaluate(() => window.lockPip.dismiss());
-    await lockScreen(true);
-    await lockScreen(false);
-    expect(await page.evaluate(() => window.lockPip.visible)).toBe(false);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(5);
-});
-
-test('offers one restore button when Chrome requires a gesture and keeps the previous player until then', async ({ page }) => {
-    await installLockTestVideo(page);
-    await openSettingsDrawer(page, '#user-settings-button');
-    await page.locator('#background_pip_open').click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-    await setHidden(page, true);
-    await page.evaluate(() => {
-        document.dispatchEvent(new Event('freeze'));
-        window.lockPip.visible = false;
-        window.lockPip.block = true;
-        document.dispatchEvent(new Event('resume'));
-    });
-    await setHidden(page, false);
-    await page.evaluate(() => document.dispatchEvent(new Event('resume')));
-    const restore = page.getByRole('button', { name: 'Restore Picture-in-Picture' });
-    await expect(restore).toHaveCount(1);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(2);
-    expect(await page.evaluate(() => document.pictureInPictureElement?.isConnected)).toBe(true);
-    expect(await page.evaluate(() => window.lockPip.exits)).toBe(0);
-    await page.evaluate(() => { window.lockPip.block = false; });
-    await restore.click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-    await expect(restore).toHaveCount(0);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(3);
-
-    // A user can also close the PiP controls while another app is in front.
-    await setHidden(page, true);
-    await page.evaluate(() => window.lockPip.dismiss());
-    await setHidden(page, false);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(3);
-    await expect(restore).toBeVisible();
-    await page.locator('#background_pip_auto').uncheck();
-    await expect(restore).toHaveCount(0);
-});
-
-test('recovers a cached page once and drops the session on navigation', async ({ page }) => {
-    await installLockTestVideo(page);
-    await openSettingsDrawer(page, '#user-settings-button');
-    await page.locator('#background_pip_open').click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-    await page.evaluate(() => {
-        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
-        document.dispatchEvent(new Event('resume'));
-    });
-    expect(await page.evaluate(() => window.lockPip.visible)).toBe(false);
-    await page.evaluate(() => {
-        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
-        window.dispatchEvent(new Event('focus'));
-    });
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(2);
-    await page.evaluate(() => {
-        window.dispatchEvent(new PageTransitionEvent('pagehide'));
-        window.dispatchEvent(new PageTransitionEvent('pageshow'));
-        document.dispatchEvent(new Event('resume'));
-    });
-    expect(await page.evaluate(() => window.lockPip.visible)).toBe(false);
-    expect(await page.evaluate(() => window.lockPip.requests)).toBe(2);
-});
-
-test('declining screen lock detection leaves manual PiP available', async ({ page }) => {
-    await installLockTestVideo(page);
-    await page.addInitScript(() => {
-        window.permissionRequests = 0;
-        Object.defineProperty(window, 'IdleDetector', { value: class {
-            static async requestPermission() {
-                window.permissionRequests++;
-                return 'denied';
-            }
-        } });
-    });
-    await openSettingsDrawer(page, '#user-settings-button');
-    const setting = page.locator('#background_pip_unlock');
-    await expect(setting).toBeVisible();
-    expect(await page.evaluate(() => window.permissionRequests)).toBe(0);
-    await setting.click();
-    await expect(setting).not.toBeChecked();
-    expect(await page.evaluate(() => window.permissionRequests)).toBe(1);
-    await page.locator('#background_pip_open').click();
-    await expect.poll(() => page.evaluate(() => window.lockPip.visible)).toBe(true);
 });
 
 test('a stale discovery response cannot load the retired recovery panel', async ({ page }) => {

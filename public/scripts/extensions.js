@@ -686,12 +686,43 @@ function autoConnectInputHandler() {
     saveSettingsDebounced();
 }
 
+function initSilentAudioButton() {
+    const button = document.getElementById('wand_silent_audio');
+    const audio = document.getElementById('silent_audio_player');
+    if (!button || !(audio instanceof HTMLAudioElement)) return;
+
+    const label = button.querySelector('span');
+    const updateLabel = () => {
+        label.textContent = audio.paused || audio.error ? t`Start silent audio` : t`Stop silent audio`;
+    };
+
+    audio.addEventListener('play', updateLabel);
+    audio.addEventListener('pause', updateLabel);
+    audio.addEventListener('error', updateLabel);
+    updateLabel();
+
+    button.addEventListener('click', async () => {
+        if (!audio.paused && !audio.error) {
+            audio.pause();
+            return;
+        }
+        if (audio.error) audio.load();
+        try {
+            await audio.play();
+            if (!audio.paused) toastr.info(t`Silent audio is playing on a loop.`);
+        } catch (error) {
+            if (error.name !== 'AbortError') toastr.warning(t`Silent audio could not play. Try again.`);
+        }
+    });
+}
+
 async function addExtensionsButtonAndMenu() {
     const buttonHTML = await renderTemplateAsync('wandButton');
     const extensionsMenuHTML = await renderTemplateAsync('wandMenu');
 
     $(document.body).append(extensionsMenuHTML);
     $('#leftSendForm').append(buttonHTML);
+    initSilentAudioButton();
 
     const button = $('#extensionsMenuButton');
     const dropdown = $('#extensionsMenu');

@@ -1,9 +1,15 @@
 <div id="extensionsMenu" class="options-content" style="display: none;">
     <div id="pip_wand_container" class="extension_container" role="listitem">
-        <button id="chat_pip_open" type="button" data-open-background-pip hidden disabled
+        <button id="chat_pip_open" type="button" class="wand-menu-button" data-open-background-pip hidden disabled
             title="Open Picture-in-Picture now" data-i18n="[title]Open Picture-in-Picture now">
             <i class="fa-solid fa-window-restore" aria-hidden="true"></i>
             <span data-i18n="Picture-in-Picture">Picture-in-Picture</span>
+        </button>
+    </div>
+    <div class="extension_container" role="listitem">
+        <button id="wand_silent_audio" type="button" class="wand-menu-button" aria-controls="silent_audio_player">
+            <i class="fa-solid fa-volume-xmark" aria-hidden="true"></i>
+            <span>Start silent audio</span>
         </button>
     </div>
     <div id="data_bank_wand_container" class="extension_container"></div>
