@@ -5301,7 +5301,13 @@
                                     <input id="background_pip_auto" type="checkbox" aria-describedby="background_pip_status" disabled>
                                     <small data-i18n="Open Picture-in-Picture when switching away">Open Picture-in-Picture when switching away</small>
                                 </label>
-                                <button id="background_pip_open" type="button" class="menu_button whitespacenowrap" aria-describedby="background_pip_status" disabled>
+                                <div id="background_pip_unlock_control" hidden>
+                                    <label for="background_pip_unlock" class="checkbox_label">
+                                        <input id="background_pip_unlock" type="checkbox" aria-describedby="background_pip_status">
+                                        <small data-i18n="Detect screen lock to restore Picture-in-Picture on unlock">Detect screen lock to restore Picture-in-Picture on unlock</small>
+                                    </label>
+                                </div>
+                                <button id="background_pip_open" type="button" class="menu_button whitespacenowrap" data-open-background-pip aria-describedby="background_pip_status" disabled>
                                     <small data-i18n="Open Picture-in-Picture now">Open Picture-in-Picture now</small>
                                 </button>
                                 <small id="background_pip_status" role="status" hidden></small>

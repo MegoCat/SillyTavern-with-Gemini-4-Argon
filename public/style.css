@@ -1140,7 +1140,19 @@ body .panelControlBar {
     padding: 1px;
 }
 
+#pip_wand_container:has(> [hidden]) {
+    display: none;
+}
+
+#chat_pip_open {
+    border: 0;
+    background: transparent;
+    font: inherit;
+    text-align: start;
+}
+
 .options-content a,
+#chat_pip_open:not([hidden]),
 #extensionsMenu>.extension_container>div,
 #extensionsMenu>div:not(.extension_container),
 .list-group>div,
@@ -1158,6 +1170,7 @@ body .panelControlBar {
 
 #extensionsMenu>.extension_container>div,
 #extensionsMenu>div:not(.extension_container),
+#chat_pip_open,
 .options-content a,
 .list-group-item {
     opacity: 0.5;
@@ -1165,6 +1178,7 @@ body .panelControlBar {
 
 #extensionsMenu>.extension_container>div:hover,
 #extensionsMenu>div:not(.extension_container):hover,
+#chat_pip_open:is(:hover, :focus-visible),
 .options-content a:hover,
 .list-group-item:hover {
     opacity: 1;
