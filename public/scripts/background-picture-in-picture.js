@@ -182,10 +182,7 @@ export function initBackgroundPictureInPicture() {
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
             openWindow();
-            return;
-        }
-        closeWindow();
-        if (automaticBlocked && !hintShown) {
+        } else if (automaticBlocked && !hintShown) {
             hintShown = true;
             toastr.info(t`Your browser blocked automatic Picture-in-Picture. Before switching away, open the wand menu and choose Picture-in-Picture.`);
         }

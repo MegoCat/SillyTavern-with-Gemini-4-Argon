@@ -3,6 +3,7 @@ import { Popper } from '../lib.js';
 import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, CLIENT_VERSION } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { renderTemplate, renderTemplateAsync } from './templates.js';
+import { initSilentAudioButton } from './silent-audio.js';
 import { delay, deleteValueByPath, equalsIgnoreCaseAndAccents, escapeHtml, isSubsetOf, sanitizeSelector, setValueByPath, versionCompare } from './utils.js';
 import { getContext } from './st-context.js';
 import { isAdmin } from './user.js';
@@ -684,36 +685,6 @@ function autoConnectInputHandler() {
     }
 
     saveSettingsDebounced();
-}
-
-function initSilentAudioButton() {
-    const button = document.getElementById('wand_silent_audio');
-    const audio = document.getElementById('silent_audio_player');
-    if (!button || !(audio instanceof HTMLAudioElement)) return;
-
-    const label = button.querySelector('span');
-    const updateLabel = () => {
-        label.textContent = audio.paused || audio.error ? t`Start silent audio` : t`Stop silent audio`;
-    };
-
-    audio.addEventListener('play', updateLabel);
-    audio.addEventListener('pause', updateLabel);
-    audio.addEventListener('error', updateLabel);
-    updateLabel();
-
-    button.addEventListener('click', async () => {
-        if (!audio.paused && !audio.error) {
-            audio.pause();
-            return;
-        }
-        if (audio.error) audio.load();
-        try {
-            await audio.play();
-            if (!audio.paused) toastr.info(t`Silent audio is playing on a loop.`);
-        } catch (error) {
-            if (error.name !== 'AbortError') toastr.warning(t`Silent audio could not play. Try again.`);
-        }
-    });
 }
 
 async function addExtensionsButtonAndMenu() {

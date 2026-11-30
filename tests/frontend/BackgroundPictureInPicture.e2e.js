@@ -22,7 +22,7 @@ test.beforeEach(async ({ page }) => {
     await page.route('**/api/settings/save', route => route.fulfill({ json: { ok: true } }));
 });
 
-test('coalesces tab and media requests and closes a window granted after returning', async ({ page }) => {
+test('keeps the same document PiP window across foreground returns, including a late grant', async ({ page }) => {
     await page.addInitScript(() => {
         const pip = {
             window: null,
@@ -55,17 +55,17 @@ test('coalesces tab and media requests and closes a window granted after returni
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
     await setHidden(page, false);
     await page.evaluate(() => window.documentPictureInPicture.grant());
-    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.title)).toBe('SillyTavern');
 
     await setHidden(page, true);
-    await page.evaluate(() => window.documentPictureInPicture.grant());
-    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.title)).toBe('SillyTavern');
     await setHidden(page, false);
-    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
+    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.title)).toBe('SillyTavern');
 
     await page.evaluate(() => document.getElementById('background_pip_auto').click());
+    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
     await setHidden(page, true);
-    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(2);
+    expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(1);
     expect(await page.evaluate(() => navigator.mediaSession.enter)).toBeNull();
 
     await setHidden(page, false);
@@ -73,6 +73,7 @@ test('coalesces tab and media requests and closes a window granted after returni
     await setHidden(page, true);
     const grantPrevious = await page.evaluateHandle(() => window.documentPictureInPicture.grant);
     await setHidden(page, false);
+    await page.locator('#background_pip_auto').uncheck();
     await page.locator('#background_pip_open').click();
     await grantPrevious.evaluate(grant => grant());
     expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
@@ -104,18 +105,20 @@ test('a foreground click reopens document PiP while the browser still reports th
     await setHidden(page, true);
     await setHidden(page, false);
     const oldWindow = await page.evaluateHandle(() => window.documentPictureInPicture.window);
-    expect(await oldWindow.evaluate(win => win.closed)).toBe(true);
+    expect(await oldWindow.evaluate(win => win.closed)).toBe(false);
+    await oldWindow.evaluate(win => win.close());
     await button.click();
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(2);
     await oldWindow.evaluate(win => win.dispatchEvent(new Event('pagehide')));
     await setHidden(page, true);
     await setHidden(page, false);
-    expect(await page.evaluate(() => window.documentPictureInPicture.window.closed)).toBe(true);
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.closed)).toBe(false);
+    await page.evaluate(() => window.documentPictureInPicture.window.close());
     await button.click();
     expect(await page.evaluate(() => window.documentPictureInPicture.requests)).toBe(3);
 });
 
-test('a denied background video request can be opened by a click, and pauses on return', async ({ page }) => {
+test('a manual video window stays open and playing on return after an automatic request was denied', async ({ page }) => {
     await page.addInitScript(() => {
         localStorage.setItem('language', 'zh-cn');
         let active = null;
@@ -144,16 +147,15 @@ test('a denied background video request can be opened by a click, and pauses on 
     expect(await video.evaluate(el => document.pictureInPictureElement === el)).toBe(true);
     await setHidden(page, true);
     await setHidden(page, false);
-    await setHidden(page, true);
-    await page.evaluate(() => window.finishVideoExit());
     await expect.poll(() => video.evaluate(el => document.pictureInPictureElement === el && !el.paused)).toBe(true);
-    await setHidden(page, false);
+    expect(await page.evaluate(() => typeof window.finishVideoExit)).toBe('undefined');
+    await page.locator('#background_pip_auto').uncheck();
     await page.evaluate(() => window.finishVideoExit());
     expect(await video.evaluate(el => el.paused && !document.pictureInPictureElement)).toBe(true);
 });
 
 for (const { api, requestsBeforeExit } of [{ api: 'standard', requestsBeforeExit: 2 }, { api: 'webkit', requestsBeforeExit: 1 }]) {
-    test(`reopens ${api} video PiP across a delayed exit on return`, async ({ page }) => {
+    test(`reopens ${api} video PiP across a delayed exit after disabling the setting`, async ({ page }) => {
         await page.addInitScript(api => {
             let active = null;
             const state = { opens: 0, finishExit: null };
@@ -194,10 +196,13 @@ for (const { api, requestsBeforeExit } of [{ api: 'standard', requestsBeforeExit
         }, api);
         await openSettingsDrawer(page, '#user-settings-button');
         const button = page.locator('#background_pip_open');
+        await page.locator('#background_pip_auto').check();
         await button.click();
         await expect.poll(() => page.evaluate(() => window.pipTest.opens)).toBe(1);
         await setHidden(page, true);
         await setHidden(page, false);
+        expect(await page.evaluate(() => window.pipTest.finishExit)).toBeNull();
+        await page.locator('#background_pip_auto').uncheck();
         await button.click();
         expect(await page.evaluate(() => window.pipTest.opens)).toBe(requestsBeforeExit);
         await page.evaluate(() => window.pipTest.finishExit());
