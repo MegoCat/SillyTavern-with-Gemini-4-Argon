@@ -385,6 +385,7 @@ export const settingsToUpdate = {
     vertexai_auth_mode: ['#vertexai_auth_mode', 'vertexai_auth_mode', false, true],
     vertexai_region: ['#vertexai_region', 'vertexai_region', false, true],
     vertexai_express_project_id: ['#vertexai_express_project_id', 'vertexai_express_project_id', false, true],
+    vertexai_express_retry_429: ['#vertexai_express_retry_429', 'vertexai_express_retry_429', true, true],
     squash_system_messages: ['#squash_system_messages', 'squash_system_messages', true, false],
     media_inlining: ['#openai_media_inlining', 'media_inlining', true, false],
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
@@ -495,6 +496,7 @@ const default_settings = {
     vertexai_auth_mode: 'express',
     vertexai_region: 'us-central1',
     vertexai_express_project_id: '',
+    vertexai_express_retry_429: true,
     squash_system_messages: false,
     media_inlining: true,
     inline_image_quality: 'auto',
@@ -2912,6 +2914,7 @@ export async function createGenerationParameters(settings, model, type, messages
             generate_data.vertexai_auth_mode = settings.vertexai_auth_mode;
             generate_data.vertexai_region = settings.vertexai_region;
             generate_data.vertexai_express_project_id = settings.vertexai_express_project_id;
+            generate_data.vertexai_express_retry_429 = settings.vertexai_express_retry_429;
         }
     }
 
@@ -7343,6 +7346,10 @@ export function initOpenAI() {
     });
     $('#vertexai_express_project_id').on('input change', function () {
         oai_settings.vertexai_express_project_id = String($(this).val()).trim();
+        saveSettingsDebounced();
+    });
+    $('#vertexai_express_retry_429').on('input', function () {
+        oai_settings.vertexai_express_retry_429 = !!$(this).prop('checked');
         saveSettingsDebounced();
     });
     $('#zai_endpoint').on('input', function () {

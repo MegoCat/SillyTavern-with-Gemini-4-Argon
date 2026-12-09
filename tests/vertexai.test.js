@@ -187,7 +187,7 @@ describe.each([
         const errors = Array.from({ length: 12 }, () => errorResponse());
         errors.forEach(error => fetchMock.mockResolvedValueOnce(error));
 
-        const response = await generate({ stream }, { notify: true });
+        const response = await generate({ stream, vertexai_express_retry_429: true }, { notify: true });
         expect(response.status).toBe(200);
         expect(await response.text()).toContain('Hello');
         expectOneNotification('AI 回复已就绪。');
@@ -275,9 +275,10 @@ describe.each([
     });
 
     test.each([
-        ['makersuite', 'express', false], ['makersuite', 'express', true],
-        ['vertexai', 'full', false], ['vertexai', 'full', true],
-    ])('does not retry 429 in %s/%s with stream=%s', async (source, mode, stream) => {
+        ['vertexai', 'express', false, false], ['vertexai', 'express', true, false],
+        ['makersuite', 'express', false, true], ['makersuite', 'express', true, true],
+        ['vertexai', 'full', false, true], ['vertexai', 'full', true, true],
+    ])('returns the original 429 error in %s/%s with stream=%s and retry=%s', async (source, mode, stream, retry) => {
         let authRequests = 0;
         if (mode === 'full') {
             const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -289,9 +290,9 @@ describe.each([
             authRequests = 1;
         }
         fetchMock.mockResolvedValueOnce(errorResponse());
-        const response = await generate({ chat_completion_source: source, vertexai_auth_mode: mode, stream }, { notify: true });
-        expect(response.ok).toBe(false);
-        expect((await response.json()).error.code).toBe(429);
+        const response = await generate({ chat_completion_source: source, vertexai_auth_mode: mode, stream, vertexai_express_retry_429: retry }, { notify: true });
+        expect(response.status).toBe(stream ? 429 : 500);
+        expect(await response.json()).toEqual({ error: { code: 429, message: 'Upstream error' } });
         expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
         expect(fetchMock).toHaveBeenCalledTimes(authRequests + 1);
         expect(retryDelayMock).not.toHaveBeenCalled();

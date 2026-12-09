@@ -482,6 +482,8 @@
     "For Gemini 4 Argon, Carbon, and Neon, Project ID is required. Use global (recommended), us, or eu for Region.": "使用 Gemini 4 Argon、Carbon 或 Neon 时，必须填写项目 ID 或项目编号。区域请选择 global（推荐）、us 或 eu。",
     "Authentication Mode": "验证模式：",
     "Express Mode (API Key)": "快速模式（API 密钥）",
+    "Automatically retry on rate limits (HTTP 429)": "遇到限流（HTTP 429）时自动重试",
+    "Wait 5–10 seconds between retries. Stop generation to cancel.": "每次重试前等待 5 至 10 秒。停止生成即可取消重试。",
     "Full Version (Service Account)": "完整版本（Service Account）",
     "(Express mode)": "（快速模式）",
     "API Key": "API 密钥",

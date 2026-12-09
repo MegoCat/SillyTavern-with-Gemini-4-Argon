@@ -18,6 +18,7 @@ test('selects Neon in Vertex Express and sends maximum effort with thought summa
         const { extractReasoningSignatureFromData } = await import('/scripts/reasoning.js');
         $('#chat_completion_source').val('vertexai').trigger('change');
         $('#vertexai_auth_mode').val('express').trigger('change');
+        $('#vertexai_express_retry_429').prop('checked', false).trigger('input');
         $('#vertexai_region').val('us-central1').trigger('input');
         $('#model_vertexai_select').val('gemini-4-neon').trigger('change');
         $('#openai_reasoning_effort').val('max').trigger('input');
@@ -27,7 +28,7 @@ test('selects Neon in Vertex Express and sends maximum effort with thought summa
         return extractReasoningSignatureFromData(reply, { mainApi: 'openai' });
     });
     expect(request).toMatchObject({
-        model: 'gemini-4-neon', vertexai_auth_mode: 'express', vertexai_region: 'global',
+        model: 'gemini-4-neon', vertexai_auth_mode: 'express', vertexai_region: 'global', vertexai_express_retry_429: false,
         reasoning_effort: 'max', include_reasoning: false,
     });
     expect(signature).toBe('text-signature');

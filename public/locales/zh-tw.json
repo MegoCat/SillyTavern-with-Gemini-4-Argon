@@ -2675,6 +2675,8 @@
     "Google Vertex AI Configuration": "Google Vertex AI 設定",
     "Authentication Mode": "驗證模式：",
     "Express Mode (API Key)": "快速模式（API 金鑰）",
+    "Automatically retry on rate limits (HTTP 429)": "遇到流量限制（HTTP 429）時自動重試",
+    "Wait 5–10 seconds between retries. Stop generation to cancel.": "每次重試前等待 5 至 10 秒。停止生成即可取消重試。",
     "Full Version (Service Account)": "完整版（服務帳號）",
     "Google Vertex AI API Key": "Google Vertex AI API 金鑰",
     "(Express mode)": "（快速模式）",

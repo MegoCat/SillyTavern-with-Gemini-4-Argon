@@ -456,8 +456,9 @@ async function sendClaudeRequest(request, response) {
  */
 async function sendMakerSuiteRequest(request, response) {
     const useVertexAi = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.VERTEXAI;
-    const retryOnRateLimit = useVertexAi && (request.body.vertexai_auth_mode || 'express') === 'express';
-    const progress = retryOnRateLimit ? new VertexProgress(response, request.body.model, Boolean(request.body.stream)) : undefined;
+    const isVertexExpress = useVertexAi && (request.body.vertexai_auth_mode || 'express') === 'express';
+    const retryOnRateLimit = isVertexExpress && request.body.vertexai_express_retry_429 !== false;
+    const progress = isVertexExpress ? new VertexProgress(response, request.body.model, Boolean(request.body.stream)) : undefined;
     const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
     let apiUrl;
     let apiKey;
