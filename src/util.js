@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import process from 'node:process';
 import { Readable } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { createRequire } from 'node:module';
 import { Buffer } from 'node:buffer';
 import { promises as dnsPromise } from 'node:dns';
@@ -731,6 +732,16 @@ export function getImages(directoryPath, sortBy = 'name', type = MEDIA_REQUEST_T
  * @returns {Promise<void>}
  */
 export async function forwardFetchResponse(from, to, observeStream) {
+    const source = from.body;
+    const socket = to.socket;
+    const closeSource = () => {
+        if (source instanceof Readable) source.destroy();
+    };
+    if (to.destroyed || socket?.destroyed) {
+        closeSource();
+        return;
+    }
+
     let statusCode = from.status;
     let statusText = from.statusText;
 
@@ -754,6 +765,7 @@ export async function forwardFetchResponse(from, to, observeStream) {
             console.warn(`Streaming request failed with status ${from.status} ${statusText}: ${detail}`);
             to.end(rawErrorText, 'utf-8');
         } catch {
+            if (to.destroyed || socket?.destroyed) return;
             console.warn(`Streaming request failed with status ${from.status} ${statusText}: Unknown error occurred`);
             to.end();
         }
@@ -761,23 +773,32 @@ export async function forwardFetchResponse(from, to, observeStream) {
         return;
     }
 
-    if (from.body && to.socket) {
-        to.locals?.observeGenerationStream?.(from);
-        observeStream?.(from.body);
-        from.body.pipe(to);
-
-        to.socket.on('close', function () {
-            if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
-
-            to.end(); // End the Express response
-        });
-
-        from.body.on('end', function () {
-            if (!observeStream) console.info('Streaming request finished');
-            to.end();
-        });
-    } else {
+    if (!source || !socket) {
+        closeSource();
         to.end();
+        return;
+    }
+
+    socket.once('close', closeSource);
+    try {
+        to.locals?.observeGenerationStream?.(from);
+        observeStream?.(source);
+        const completion = finished(source, { readable: true, writable: false, cleanup: true });
+        source.pipe(to);
+        await completion;
+        if (!observeStream) console.info('Streaming request finished');
+    } catch (error) {
+        closeSource();
+        if (socket.destroyed) return;
+        if (!to.headersSent) {
+            // Let the route send its error status with the matching HTTP reason phrase.
+            to.statusMessage = '';
+            throw error;
+        }
+        console.warn('Streaming request interrupted:', error.message);
+        to.destroy();
+    } finally {
+        socket.off('close', closeSource);
     }
 }
 

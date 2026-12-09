@@ -2620,10 +2620,10 @@ router.post('/generate', async function (request, response) {
             `${apiUrl}/completions` :
             `${apiUrl}/chat/completions`;
 
+        if (response.destroyed) return;
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
-            controller.abort();
+        response.once('close', () => {
+            if (!response.writableFinished) controller.abort();
         });
 
         if (!isTextCompletion && Array.isArray(request.body.tools) && request.body.tools.length > 0) {
@@ -2708,6 +2708,7 @@ router.post('/generate', async function (request, response) {
             }
         }
     } catch (error) {
+        if (response.destroyed && error.name === 'AbortError') return;
         console.error('Generation failed', error);
         const message = error.code === 'ECONNREFUSED'
             ? `Connection refused: ${error.message}`

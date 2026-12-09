@@ -62,9 +62,14 @@ function observeStream(source, jsonLines, onPayload, onError) {
         }
     });
     lines.once('close', dispatch);
-    lines.once('error', onError);
+    // node-fetch can emit an abort error again while destroying the response body.
+    lines.on('error', onError);
     source.once('close', () => {
-        if (!source.readableEnded) onError();
+        if (!source.readableEnded) {
+            data = [];
+            lines.close();
+            onError();
+        }
     });
 }
 
