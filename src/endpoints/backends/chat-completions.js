@@ -1,7 +1,6 @@
 /* eslint-disable dot-notation */
 import { createHmac } from 'node:crypto';
 import process from 'node:process';
-import { setTimeout as delay } from 'node:timers/promises';
 import util from 'node:util';
 import express from 'express';
 import fetch from 'node-fetch';
@@ -68,10 +67,12 @@ import {
     getWebTokenizer,
 } from '../tokenizers.js';
 import { getGoogleApiConfig } from '../google.js';
-import { getGemini4Model } from '../../../public/scripts/util/gemini.js';
+import { allowsToolCalls, getGeminiResponseOutcome } from '../../../public/scripts/util/generation-result.js';
+import { getGemini4Model, getGeminiOutputTokens } from '../../../public/scripts/util/gemini.js';
 import { getCookieSecret } from '../../users.js';
 import { fetchGoogleModels, GoogleModelsHttpError } from './google-models.js';
 import { VertexProgress } from './vertex-progress.js';
+import { VertexRetry, vertexRetryStatus } from './vertex-retry.js';
 import { googleResponseForLog } from './vertex-response-metadata.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -457,7 +458,7 @@ async function sendClaudeRequest(request, response) {
 async function sendMakerSuiteRequest(request, response) {
     const useVertexAi = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.VERTEXAI;
     const isVertexExpress = useVertexAi && (request.body.vertexai_auth_mode || 'express') === 'express';
-    const retryOnRateLimit = isVertexExpress && request.body.vertexai_express_retry_429 !== false;
+    const retry = isVertexExpress && request.body.vertexai_express_retry_429 !== false ? new VertexRetry(request) : undefined;
     const progress = isVertexExpress ? new VertexProgress(response, request.body.model, Boolean(request.body.stream)) : undefined;
     const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
     let apiUrl;
@@ -483,8 +484,7 @@ async function sendMakerSuiteRequest(request, response) {
     }
 
     const model = String(request.body.model);
-    const gemini4Model = getGemini4Model(model);
-    const isGemini4 = Boolean(gemini4Model);
+    const isGemini4 = Boolean(getGemini4Model(model));
     const stream = Boolean(request.body.stream);
     const enableWebSearch = Boolean(request.body.enable_web_search);
     const requestImages = Boolean(request.body.request_images);
@@ -511,10 +511,7 @@ async function sendMakerSuiteRequest(request, response) {
     };
 
     // Gemini 4 requires continuation handling beyond its single-request output limits.
-    if (isGemini4 && Number.isFinite(generationConfig.maxOutputTokens)) {
-        const segmentLimit = stream || gemini4Model === 'gemini-4-neon' ? 65536 : 32768;
-        generationConfig.maxOutputTokens = Math.min(generationConfig.maxOutputTokens, segmentLimit);
-    }
+    generationConfig.maxOutputTokens = getGeminiOutputTokens(model, stream, generationConfig.maxOutputTokens);
 
     function getGeminiBody() {
         // #region UGLY MODEL LISTS AREA
@@ -672,17 +669,18 @@ async function sendMakerSuiteRequest(request, response) {
     }
 
     const body = getGeminiBody();
-    if (!progress) console.debug(`${apiName} request:`, body);
+    const allowTools = allowsToolCalls(request.body);
+    if (!progress) console.debug(`${apiName} request:`, { model, stream, turns: body.contents.length });
 
     const controller = new AbortController();
     let upstreamController;
-    request.socket.removeAllListeners('close');
-    request.socket.on('close', () => {
+    const cancel = () => {
+        if (response.writableFinished) return;
         controller.abort();
         upstreamController?.abort();
-        progress?.finish('cancelled');
-    });
-    if (response.destroyed) controller.abort();
+    };
+    response.once('close', cancel);
+    if (response.destroyed) cancel();
 
     try {
         const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
@@ -715,40 +713,37 @@ async function sendMakerSuiteRequest(request, response) {
             upstreamController = new AbortController();
             progress?.attempt();
             generateResponse = await fetch(url, { ...fetchOptions, signal: upstreamController.signal });
-            if (!retryOnRateLimit || generateResponse.status !== 429) break;
+            if (generateResponse.status !== 429 || !retry) break;
+            const retryDelay = retry.nextDelay(generateResponse);
+            if (retryDelay === undefined) break;
 
             // Cancel even unfinished error bodies and release their abort listeners.
             upstreamController.abort();
             generateResponse.body?.destroy();
-            const retryDelay = 5000 + Math.floor(Math.random() * 5001);
             progress.rateLimited(retryDelay);
-            await delay(retryDelay, undefined, { signal: controller.signal });
+            await retry.wait(retryDelay, controller.signal);
         }
 
         progress?.headers(generateResponse);
         if (stream) {
-            try {
-                // Pipe remote SSE stream to Express response
-                await forwardFetchResponse(generateResponse, response, progress && (source => progress.observeStream(source, response, controller.signal)));
-            } catch (error) {
-                console.error('Error forwarding streaming response:', error);
-                if (!response.headersSent) {
-                    return response.status(500).send({ error: true });
-                }
-            }
+            const observe = progress && (source => progress.observeStream(source, controller.signal, allowTools));
+            await forwardFetchResponse(generateResponse, response, observe, { redactErrors: true });
         } else {
             if (!generateResponse.ok) {
                 const errorText = await generateResponse.text();
-                console.warn(`${apiName} API returned error: ${generateResponse.status} ${generateResponse.statusText} ${errorText}`);
-                const errorJson = tryParse(errorText) ?? { error: true };
-                return response.status(500).send(errorJson);
+                const status = generateResponse.status;
+                console.warn(`${apiName} API returned HTTP ${status}`);
+                const errorJson = tryParse(errorText) ?? { error: { message: `${apiName} returned HTTP ${status}` } };
+                // Match streaming requests and keep browser Basic authentication intact.
+                return response.status(status === 401 ? 400 : status).send(errorJson);
             }
 
             /** @type {any} */
             const generateResponseJson = await generateResponse.json();
 
-            const capturedMetadata = progress?.metadata?.add(generateResponseJson);
-            const logDetails = capturedMetadata ? [] : [googleResponseForLog(generateResponseJson)];
+            const outcome = getGeminiResponseOutcome(generateResponseJson, { allowTools });
+            progress?.recordResponse(generateResponseJson, outcome);
+            const logDetails = progress ? [] : [googleResponseForLog(generateResponseJson)];
             const candidates = generateResponseJson?.candidates;
             if (!candidates || candidates.length === 0) {
                 let message = `${apiName} API returned no candidate`;
@@ -756,33 +751,36 @@ async function sendMakerSuiteRequest(request, response) {
                 if (generateResponseJson?.promptFeedback?.blockReason) {
                     message += `\nPrompt was blocked due to : ${generateResponseJson.promptFeedback.blockReason}`;
                 }
-                progress?.finish('failed');
                 return response.send({ error: { message } });
             }
 
             const responseContent = candidates[0].content ?? candidates[0].output;
-            const functionCall = (candidates?.[0]?.content?.parts ?? []).some(part => part.functionCall);
-            const inlineData = (candidates?.[0]?.content?.parts ?? []).some(part => part.inlineData);
             if (!progress) console.debug(`${apiName} response:`, util.inspect(logDetails[0], { depth: 5, colors: true }));
 
-            const responseText = typeof responseContent === 'string' ? responseContent : responseContent?.parts?.filter(part => !part.thought)?.map(part => part.text)?.join('\n\n');
-            if (!responseText && !functionCall && !inlineData) {
-                let message = `${apiName} Candidate text empty`;
+            if (outcome === 'failed') {
+                const reason = candidates[0]?.finishReason;
+                const message = reason ? `${apiName} returned no usable reply (${reason})` : `${apiName} Candidate text empty`;
                 console.warn(message, ...logDetails);
-                progress?.finish('failed');
                 return response.send({ error: { message } });
             }
 
+            const responseText = typeof responseContent === 'string' ? responseContent : responseContent?.parts
+                ?.filter(part => !part?.thought && typeof part?.text === 'string' && part.text.length)
+                .map(part => part.text).join('\n\n');
             // Wrap it back to OAI format (responseContent includes thought signatures in parts array)
             const reply = { choices: [{ 'message': { 'content': responseText } }], responseContent };
             return response.send(reply);
         }
     } catch (error) {
-        if (controller.signal.aborted) return;
-        console.error(`Error communicating with ${apiName} API:`, error);
+        if (controller.signal.aborted || response.destroyed) return;
+        // Fetch errors can include the full URL, including the provider key.
+        console.error(`Error communicating with ${apiName} API`, error.code ?? error.name);
         if (!response.headersSent) {
-            return response.status(500).send({ error: true });
+            return response.status(502).send({ error: { message: `${apiName} did not return a valid response.` } });
         }
+        response.destroy();
+    } finally {
+        response.off('close', cancel);
     }
 }
 
@@ -1768,6 +1766,8 @@ async function sendAzureOpenAIRequest(request, response) {
 }
 
 export const router = express.Router();
+
+router.post('/vertex-retry', vertexRetryStatus);
 
 router.post('/status', async function (request, statusResponse) {
     try {

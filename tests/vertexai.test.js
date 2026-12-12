@@ -39,7 +39,7 @@ describe.each([
         const app = express();
         app.use(express.json());
         app.use((req, _res, next) => {
-            req.user = { directories: {} };
+            req.user = { directories: {}, profile: { handle: req.get('X-Test-Account') || 'alice' } };
             next();
         });
         app.post('/generate', observeGenerationResponse);
@@ -70,11 +70,15 @@ describe.each([
 
     afterEach(() => jest.restoreAllMocks());
 
-    async function generate(overrides = {}, { signal, notify = false } = {}) {
+    async function generate(overrides = {}, { signal, notify = false, notificationId } = {}) {
         return fetch(`${baseUrl}/generate`, {
             method: 'POST',
             signal,
-            headers: { 'Content-Type': 'application/json', ...(notify && { 'X-ST-Termux-Notify': '1' }) },
+            headers: {
+                'Content-Type': 'application/json',
+                ...(notify && { 'X-ST-Termux-Notify': '1' }),
+                ...(notificationId && { 'X-ST-Termux-Id': notificationId }),
+            },
             body: JSON.stringify({
                 chat_completion_source: 'vertexai', vertexai_auth_mode: 'express',
                 vertexai_express_project_id: 'test-project',
@@ -124,7 +128,7 @@ describe.each([
             futureField: { ...first.futureField, ...last.futureField }, candidates: [{ ...last.candidates[0], content }],
         };
         const sse = '\uFEFF' + JSON.stringify(first, null, 2).split('\n').map(line => 'data: ' + line).join('\r\n')
-            + '\r\n\r\n: ping\r\n\r\ndata: invalid event\r\n\r\ndata: ' + JSON.stringify(last) + '\r\n\r\ndata: [DONE]\r\n\r\n';
+            + '\r\n\r\n: ping\r\n\r\ndata: ' + JSON.stringify(last) + '\r\n\r\ndata: [DONE]\r\n\r\n';
         const bytes = Buffer.from(sse);
         const split = bytes.indexOf('测') + 1;
         fetchMock.mockResolvedValueOnce({
@@ -134,17 +138,61 @@ describe.each([
 
         const response = await generate({ stream });
         const body = stream ? Buffer.from(await response.arrayBuffer()) : await response.json();
-        const expected = stream ? bytes : { choices: [{ message: { content: 'Example reply\n\n' } }], responseContent: content };
+        const expected = stream ? bytes : { choices: [{ message: { content: 'Example reply' } }], responseContent: content };
         expect(body).toEqual(expected);
         const reports = logs.mock.calls.map(([line]) => line).filter(line => line.includes('API metadata '));
         expect(reports).toHaveLength(1);
         expect(reports[0]).toContain('done | total');
         const metadata = JSON.parse(reports[0].split('API metadata ')[1]);
         expect(metadata).toEqual({
-            ...full, candidates: [{ ...last.candidates[0], content: { role: 'model', parts: [
-                { futurePartField: false }, { inlineData: { mimeType: 'image/png', extra: 0 } },
-            ] } }],
+            modelVersion: model, createTime: first.createTime, responseId: first.responseId,
+            usageMetadata: { promptTokenCount: 22405, candidatesTokenCount: 12030, totalTokenCount: 34435 },
+            candidates: [{ index: 0, finishReason: 'STOP' }],
         });
+    });
+
+    test.each([false, true])('keeps signed turns intact and reports only the final reply across tool rounds, stream=%s', async stream => {
+        const logs = jest.spyOn(console, 'info').mockImplementation(() => {});
+        const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }];
+        const messages = [
+            { role: 'user', content: 'Question' },
+            { role: 'assistant', content: 'First', signature: 'original-first' },
+            { role: 'assistant', content: 'Second', signature: 'original-second' },
+            { role: 'user', content: 'Look up' },
+        ];
+        const options = { notify: true, notificationId: `${model}-${stream}` };
+        const mockPacket = parts => {
+            const packet = { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] };
+            fetchMock.mockResolvedValueOnce({
+                ok: true, status: 200, statusText: 'OK',
+                body: Readable.from([`data: ${JSON.stringify(packet)}\n\n`]), json: async () => packet,
+            });
+        };
+        mockPacket([{ functionCall: { name: 'lookup' }, thoughtSignature: 'tool-signature' }]);
+        expect(await (await generate({ messages, tools, stream }, options)).text()).toContain('tool-signature');
+        const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+        expect(sent.contents[1].parts).toEqual([
+            { text: 'First', thoughtSignature: 'original-first' },
+            { text: 'Second', thoughtSignature: 'original-second' },
+        ]);
+        expect(logs.mock.calls.at(-1)[0]).toContain('tool | total');
+        expect(notification).not.toHaveBeenCalled();
+        messages.push(
+            { role: 'assistant', tool_calls: [{ id: 'lookup', type: 'function', function: { name: 'lookup', arguments: '{}' }, signature: 'tool-signature' }] },
+            { role: 'tool', tool_call_id: 'lookup', content: 'Result' },
+        );
+        mockPacket([{ text: 'Answer' }, { text: 'Complete', thoughtSignature: 'reply-signature' }]);
+        const final = await generate({ messages, tools, stream }, options);
+        const text = stream
+            ? JSON.parse((await final.text()).slice('data: '.length)).candidates[0].content.parts.map(part => part.text).join('\n\n')
+            : (await final.json()).choices[0].message.content;
+        expect(text).toBe('Answer\n\nComplete');
+        expect(JSON.parse(fetchMock.mock.calls[1][1].body).contents.at(-2).parts[0]).toMatchObject({
+            functionCall: { name: 'lookup', args: {} }, thoughtSignature: 'tool-signature',
+        });
+        expect(logs.mock.calls.at(-1)[0]).toContain('done | total');
+        expect(logs.mock.calls.flat().join(' ')).not.toMatch(/original-first|tool-signature|reply-signature|Answer/);
+        expectOneNotification('AI 回复已就绪。');
     });
 
     test('omits part signatures from full Google response logs and warnings', async () => {
@@ -174,7 +222,7 @@ describe.each([
         expect((await (await generate()).json()).error.message).toContain('SAFETY');
         const summary = logs.mock.calls.at(-1)[0];
         expect(summary).toContain('failed | total');
-        expect(JSON.parse(summary.split('API metadata ')[1])).toEqual(packet);
+        expect(JSON.parse(summary.split('API metadata ')[1])).toEqual({ promptFeedback: { blockReason: 'SAFETY' } });
         expect(warnings).toHaveBeenCalledWith('Google Vertex AI API returned no candidate');
     });
 
@@ -233,6 +281,69 @@ describe.each([
         }
     });
 
+    test.each([
+        [1, 0, 2],
+        [0, 12, 3],
+        [4, 5, 1],
+    ])('honors Retry-After within the retry count (%i) and total wait (%is)', async (maxRetries, maxWait, attempts) => {
+        const errors = Array.from({ length: 3 }, () => ({
+            ...errorResponse(), headers: new Headers({ 'Retry-After': '6' }),
+        }));
+        errors.forEach(error => fetchMock.mockResolvedValueOnce(error));
+        const response = await generate({
+            vertexai_express_max_retries: maxRetries,
+            vertexai_express_max_wait_seconds: maxWait,
+        });
+        expect((await response.json()).error.code).toBe(429);
+        expect(fetchMock).toHaveBeenCalledTimes(attempts);
+        expect(retryDelayMock.mock.calls.map(([ms]) => ms)).toEqual(Array(attempts - 1).fill(6000));
+    });
+
+    test('accepts an HTTP-date Retry-After and falls back to jitter for invalid hints', async () => {
+        const date = new Date(Date.now() + 30000).toUTCString();
+        for (const header of [date, 'invalid']) {
+            fetchMock.mockResolvedValueOnce({ ...errorResponse(), headers: new Headers({ 'Retry-After': header }) });
+        }
+        const response = await generate();
+        expect(await response.text()).toContain('Hello');
+        const [first, second] = retryDelayMock.mock.calls.map(([ms]) => ms);
+        expect(first).toBeGreaterThan(25000);
+        expect(first).toBeLessThanOrEqual(30000);
+        expect(second).toBeGreaterThanOrEqual(5000);
+        expect(second).toBeLessThanOrEqual(10000);
+    });
+
+    const retryId = 'df03fc9a-6c77-4684-b983-559af1f10af4';
+
+    async function retryStatus(retry, account = 'alice') {
+        const result = await fetch(`${baseUrl}/vertex-retry`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Test-Account': account },
+            body: JSON.stringify({ id: retryId, retry }),
+        });
+        return result.json();
+    }
+
+    test('the current user can skip only their own active wait, without sending another generation', async () => {
+        let ready;
+        const waiting = new Promise(resolve => { ready = resolve; });
+        retryDelayMock.mockImplementationOnce((ms, value, options) => {
+            ready();
+            return delay(ms, value, options);
+        });
+        fetchMock.mockResolvedValueOnce(errorResponse());
+        const pending = generate({ stream: true, vertexai_retry_id: retryId });
+        await waiting;
+        expect(await retryStatus(1, 'bob')).toBeNull();
+        const current = await retryStatus(2);
+        expect(current).toEqual({ count: 1, startedAt: expect.any(Number), retryAt: expect.any(Number), now: expect.any(Number) });
+        expect(current.retryAt).toBeGreaterThan(current.now);
+        expect(await retryStatus(1)).toBeNull();
+        expect(await (await pending).text()).toContain('Hello');
+        expect(await retryStatus()).toBeNull();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls[0][1].body).not.toContain(retryId);
+    });
+
     test('retries when the auth mode defaults to Express', async () => {
         fetchMock.mockResolvedValueOnce(errorResponse());
         const response = await generate({ vertexai_auth_mode: undefined });
@@ -255,6 +366,7 @@ describe.each([
     });
 
     test('waits for the stream and reports an error inside a successful HTTP response', async () => {
+        const logs = jest.spyOn(console, 'info').mockImplementation(() => {});
         const body = new PassThrough();
         fetchMock.mockResolvedValueOnce({ ok: true, status: 200, statusText: 'OK', body });
         body.write('data: {"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}\r\n\r\n');
@@ -263,14 +375,44 @@ describe.each([
         body.write('data: {"er');
         body.end('ror":{"message":"Private upstream detail"}}\r\n\r\n');
         expect(await response.text()).toContain('Private upstream detail');
+        expect(logs.mock.calls.at(-1)[0]).toContain('failed | total');
+        expect(logs.mock.calls.flat().join(' ')).not.toContain('Private upstream detail');
         expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
     });
 
     test('reports a partial Gemini stream that ends before its finish reason', async () => {
+        const logs = jest.spyOn(console, 'info').mockImplementation(() => {});
         const body = Readable.from(['data: {"candidates":[{"content":{"parts":[{"text":"Partial"}]}}]}\n\n']);
         fetchMock.mockResolvedValueOnce({ ok: true, status: 200, statusText: 'OK', body });
         const response = await generate({ stream: true }, { notify: true });
         expect(await response.text()).toContain('Partial');
+        expect(logs.mock.calls.at(-1)[0]).toContain('incomplete | total');
+        expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
+    });
+
+    test('returns a structured 502 for an upstream failure before the first byte', async () => {
+        const logs = jest.spyOn(console, 'info').mockImplementation(() => {});
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+        fetchMock.mockImplementationOnce(async () => {
+            const body = new PassThrough();
+            setImmediate(() => body.destroy(new Error('Private upstream URL')));
+            return { ok: true, status: 200, statusText: 'OK', body };
+        });
+        const response = await generate({ stream: true }, { notify: true });
+        expect(response.status).toBe(502);
+        expect(response.statusText).toBe('Bad Gateway');
+        expect((await response.json()).error.message).toContain('Google Vertex AI');
+        expect(errors.mock.calls.flat().join(' ')).not.toContain('Private upstream URL');
+        expect(logs.mock.calls.filter(([line]) => line.includes('failed | total'))).toHaveLength(1);
+        expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
+        expect((await generate()).ok).toBe(true);
+    });
+
+    test('rejects a blocked candidate that also contains partial text', async () => {
+        const packet = { candidates: [{ content: { parts: [{ text: 'Partial' }] }, finishReason: 'SAFETY' }] };
+        fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => packet });
+        const response = await generate({}, { notify: true });
+        expect((await response.json()).error.message).toContain('SAFETY');
         expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
     });
 
@@ -291,7 +433,7 @@ describe.each([
         }
         fetchMock.mockResolvedValueOnce(errorResponse());
         const response = await generate({ chat_completion_source: source, vertexai_auth_mode: mode, stream, vertexai_express_retry_429: retry }, { notify: true });
-        expect(response.status).toBe(stream ? 429 : 500);
+        expect(response.status).toBe(429);
         expect(await response.json()).toEqual({ error: { code: 429, message: 'Upstream error' } });
         expectOneNotification('AI 回复生成失败，请打开酒馆查看。');
         expect(fetchMock).toHaveBeenCalledTimes(authRequests + 1);
@@ -308,8 +450,9 @@ describe.each([
         });
         fetchMock.mockResolvedValue(errorResponse());
         const controller = new AbortController();
-        const pending = generate({ stream }, { signal: controller.signal, notify: true }).catch(error => error);
+        const pending = generate({ stream, vertexai_retry_id: retryId }, { signal: controller.signal, notify: true }).catch(error => error);
         const upstreamSignal = await waiting;
+        expect((await retryStatus()).count).toBe(1);
         const aborted = once(upstreamSignal, 'abort');
         controller.abort();
 
@@ -318,6 +461,7 @@ describe.each([
         await expect(retryDelayMock.mock.results[0].value).rejects.toMatchObject({ name: 'AbortError' });
         expect(upstreamSignal.aborted).toBe(true);
         expect(logs.mock.calls.filter(([line]) => String(line).includes('cancelled | total'))).toHaveLength(1);
+        expect(await retryStatus()).toBeNull();
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(retryDelayMock).toHaveBeenCalledTimes(1);
         expect(notification).not.toHaveBeenCalled();

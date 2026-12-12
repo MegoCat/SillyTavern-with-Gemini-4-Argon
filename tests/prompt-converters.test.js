@@ -1158,20 +1158,26 @@ describe('convertGooglePrompt', () => {
         expect(result.contents[3].parts[0].thoughtSignature).toBe('signature-2');
     });
 
-    test('preserves the final signed text part when Neon history messages are merged', () => {
-        const result = mod.convertGooglePrompt([
-            { role: 'user', content: 'Start' },
-            { role: 'assistant', content: 'First answer', signature: 'first-signature' },
-            { role: 'assistant', content: [{ type: 'text', text: 'More' }, { type: 'text', text: ' detail' }], signature: 'final-signature' },
-            { role: 'user', content: 'Continue' },
-            { role: 'assistant', content: 'Prefill', signature: 'old-signature' },
-        ], 'gemini-4-neon', false, names);
-        expect(result.contents[1].parts).toEqual([
-            { text: 'First answer', thoughtSignature: 'first-signature' },
-            { text: 'More' }, { text: ' detail', thoughtSignature: 'final-signature' },
-        ]);
-        expect(result.contents[2]).toEqual({ role: 'user', parts: [{ text: 'Continue\n\nPrefill' }] });
-    });
+    for (const model of ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash']) {
+        test(`replays signed history only once on ${model} and strips signatures from user turns`, () => {
+            const result = mod.convertGooglePrompt([
+                { role: 'user', content: 'Start', signature: 'user-signature' },
+                { role: 'assistant', content: 'First answer', signature: 'first-signature' },
+                { role: 'assistant', content: [{ type: 'text', text: 'More' }, { type: 'text', text: ' detail' }], signature: 'final-signature' },
+                { role: 'assistant', content: 'Unsigned' },
+                { role: 'assistant', content: 'Last', signature: 'last-signature' },
+                { role: 'user', content: 'Continue' },
+                { role: 'assistant', content: 'Prefill', signature: 'old-signature' },
+            ], model, false, names);
+            expect(result.contents[0]).toEqual({ role: 'user', parts: [{ text: 'Start' }] });
+            expect(result.contents[1].parts).toEqual([
+                { text: 'First answer', thoughtSignature: 'first-signature' },
+                { text: 'More' }, { text: ' detail', thoughtSignature: 'final-signature' },
+                { text: 'Unsigned' }, { text: 'Last', thoughtSignature: 'last-signature' },
+            ]);
+            expect(result.contents[2]).toEqual({ role: 'user', parts: [{ text: 'Continue\n\nPrefill' }] });
+        });
+    }
 
     test('converts image_url to inlineData', () => {
         const messages = [

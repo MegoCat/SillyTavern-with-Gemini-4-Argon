@@ -1,9 +1,10 @@
 import process from 'node:process';
-import { finished } from 'node:stream';
 import { inspect } from 'node:util';
+import { createGenerationResult, isVisibleGeminiPart } from '../../../public/scripts/util/generation-result.js';
 import { LOG_LEVELS } from '../../constants.js';
+import { observeGenerationStream } from '../../generation-stream.js';
 import { color, getConfigValue } from '../../util.js';
-import { VertexResponseMetadata } from './vertex-response-metadata.js';
+import { MAX_METADATA_CHARS, VertexResponseMetadata } from './vertex-response-metadata.js';
 
 const live = new Set();
 let nextId = 0;
@@ -51,24 +52,28 @@ function print(message) {
 
 /** Server-observed timings for one Vertex Express request. */
 export class VertexProgress {
-    constructor(response, model, stream) {
+    constructor(response, model, stream, mode = getConfigValue('gemini.vertexExpressLogMode', 'standard')) {
         this.id = ++nextId;
         this.started = performance.now();
         this.stream = stream;
         this.limits = 0;
         const showInfo = getConfigValue('logging.minLogLevel', LOG_LEVELS.DEBUG, 'number') <= LOG_LEVELS.INFO;
-        this.interactive = showInfo && process.stdout.isTTY && process.env.TERM !== 'dumb';
-        this.metadata = showInfo ? new VertexResponseMetadata() : undefined;
+        this.compact = mode === 'compact';
+        this.interactive = showInfo && !this.compact && process.stdout.isTTY && process.env.TERM !== 'dumb';
+        this.metadata = showInfo ? new VertexResponseMetadata(mode === 'detailed') : undefined;
         this.tag = `[Vertex #${this.id}]`;
-        const safeModel = String(model).replace(/[^a-zA-Z0-9._/-]/g, '').slice(0, 80);
-        print(`${this.tag} ${safeModel} | ${stream ? 'stream' : 'JSON'}`);
+        this.model = String(model).replace(/[^a-zA-Z0-9._/-]/g, '').slice(0, 80);
+        if (!this.compact) print(`${this.tag} ${this.model} | ${stream ? 'stream' : 'JSON'}`);
         if (this.interactive) {
             live.add(this);
             timer ??= setInterval(draw, 1000).unref();
             draw();
         }
 
-        const onFinish = () => this.finish(response.statusCode >= 400 ? 'failed' : 'done');
+        const onFinish = () => {
+            const outcome = this.result?.outcome({ allowTools: this.allowTools }) ?? this.jsonOutcome;
+            this.finish(response.statusCode >= 400 || !outcome ? 'failed' : outcome === 'completed' ? 'done' : outcome);
+        };
         const onClose = () => this.finish('cancelled');
         const onError = () => this.finish('failed');
         response.once('finish', onFinish);
@@ -101,25 +106,40 @@ export class VertexProgress {
         this.headersAt = performance.now();
         this.waitForBody = this.stream && upstream.ok && Boolean(upstream.body);
         if (!this.waitForBody) this.bodyAt = this.headersAt;
-        if (upstream.ok) {
+        if (upstream.ok && !this.compact) {
             const limited = this.limits ? ` | 429 x${this.limits} ${duration(this.attemptAt - this.firstAttempt)}` : '';
             print(`${this.tag} HTTP ${upstream.status}${limited} | wait ${duration(this.headersAt - this.attemptAt)}`);
         }
         if (this.interactive) draw();
     }
 
-    observeStream(source, response, signal) {
+    recordResponse(packet, outcome) {
+        this.jsonOutcome = outcome;
+        this.metadata?.add(packet);
+    }
+
+    observeStream(source, signal, allowTools = true) {
+        this.allowTools = allowTools;
+        this.result = createGenerationResult({ gemini: true });
         source.once('data', () => {
             this.bodyAt = performance.now();
             if (this.interactive) draw();
         });
-        this.metadata?.observeStream(source);
-        const cleanup = finished(source, { readable: true, writable: false }, error => {
-            cleanup();
-            if (error && !signal.aborted) {
-                this.finish('failed');
-                response.destroy(error);
-            }
+        observeGenerationStream(source, {
+            onPayload: packet => {
+                this.result.add(packet);
+                this.metadata?.add(packet);
+                const candidate = packet?.candidates?.[0];
+                const content = candidate?.content ?? candidate?.output;
+                if (typeof content === 'string' ? content.trim() : Array.isArray(content?.parts) && content.parts.some(isVisibleGeminiPart)) {
+                    this.lastOutput = performance.now();
+                    this.firstOutput ??= this.lastOutput;
+                }
+            },
+            // Only the forwarding layer knows whether it can still send a 502.
+            onError: () => {
+                if (!signal.aborted) this.finish('failed');
+            },
         });
     }
 
@@ -148,11 +168,21 @@ export class VertexProgress {
         const attempt = this.backoffAt === undefined ? (this.attemptAt ?? end) : end;
         const headers = this.headersAt ?? end;
         const body = this.bodyAt ?? end;
-        const parts = [`prep ${duration(first - this.started)}`];
+        const parts = this.compact ? [this.model] : [`prep ${duration(first - this.started)}`];
         if (this.limits) parts.push(`429 x${this.limits} ${duration(attempt - first)}`);
-        if (this.attemptAt !== undefined && this.backoffAt === undefined) parts.push(`wait ${duration(headers - attempt)}`);
-        if (this.waitForBody) parts.push(`first byte ${duration(body - headers)}`);
-        if (this.bodyAt !== undefined) parts.push(`receive ${duration(end - body)}`);
+        const metadata = this.metadata?.snapshot();
+        this.metadata = undefined;
+        if (!this.compact) {
+            if (this.attemptAt !== undefined && this.backoffAt === undefined) parts.push(`wait ${duration(headers - attempt)}`);
+            if (this.waitForBody) parts.push(`first byte ${duration(body - headers)}`);
+            if (this.bodyAt !== undefined) parts.push(`receive ${duration(end - body)}`);
+            if (this.firstOutput !== undefined) parts.push(`first output at ${duration(this.firstOutput - this.started)}`);
+            const tokens = metadata?.usageMetadata?.candidatesTokenCount;
+            const seconds = (this.lastOutput - this.firstOutput) / 1000;
+            if (outcome === 'done' && seconds >= 0.1 && Number.isSafeInteger(tokens) && tokens > 0) {
+                parts.push(`~${(tokens / seconds).toFixed(1)} tokens/s`);
+            }
+        }
         live.delete(this);
         if (!live.size) {
             clearInterval(timer);
@@ -173,14 +203,12 @@ export class VertexProgress {
         } else {
             summary = [title, ...parts].join(' | ');
         }
-        const metadata = this.metadata?.snapshot();
-        this.metadata = undefined;
         if (metadata && Object.keys(metadata).length) {
             const detail = this.interactive ? inspect(metadata, {
-                colors: color.level > 0, depth: null, maxArrayLength: null, maxStringLength: null,
+                colors: false, depth: 8, maxArrayLength: 12, maxStringLength: 256,
                 breakLength: process.stdout.columns || 80, compact: 3,
             }) : JSON.stringify(metadata);
-            summary += `\n  API metadata ${detail}`;
+            summary += (this.compact ? ' | ' : '\n  ') + 'API metadata ' + detail.slice(0, MAX_METADATA_CHARS);
         }
         print(summary);
         draw();

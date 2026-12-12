@@ -9,7 +9,7 @@ import lodash from 'lodash';
 
 import { readSecret, SECRET_KEYS } from './secrets.js';
 import { GEMINI_SAFETY, VERTEX_SAFETY } from '../constants.js';
-import { getGemini4Model } from '../../public/scripts/util/gemini.js';
+import { GEMINI_4_REGIONS, getGemini4Model, normalizeVertexRegion } from '../../public/scripts/util/gemini.js';
 import { delay, getConfigValue, trimTrailingSlash } from '../util.js';
 
 const API_MAKERSUITE = 'https://generativelanguage.googleapis.com';
@@ -50,32 +50,37 @@ export async function getVertexAIAuth(request) {
     }
 
     if (authMode === 'express') {
-        const apiKey = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI);
+        const apiKey = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI, request.body.secret_id);
         if (apiKey) {
             return {
                 authHeader: `Bearer ${apiKey}`,
                 authType: 'express',
             };
         }
+        if (request.body.secret_id) throw new Error('API key is required for Vertex AI Express mode. The selected key was not found.');
         throw new Error('API key is required for Vertex AI Express mode');
     } else if (authMode === 'full') {
         // Get service account JSON from backend storage
-        const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
+        const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, request.body.secret_id);
 
         if (serviceAccountJson) {
+            let serviceAccount;
             try {
-                const serviceAccount = JSON.parse(serviceAccountJson);
-                const jwtToken = await generateJWTToken(serviceAccount);
-                const accessToken = await getAccessToken(jwtToken);
-                return {
-                    authHeader: `Bearer ${accessToken}`,
-                    authType: 'full',
-                };
-            } catch (error) {
-                console.error('Failed to authenticate with service account:', error);
-                throw new Error(`Service account authentication failed: ${error.message}`);
+                serviceAccount = JSON.parse(serviceAccountJson);
+            } catch {
+                // JSON syntax errors can quote part of a private key.
+                throw new Error('Invalid Vertex AI service account JSON.');
             }
+            const projectId = getProjectIdFromServiceAccount(serviceAccount);
+            const jwtToken = await generateJWTToken(serviceAccount);
+            const accessToken = await getAccessToken(jwtToken);
+            return {
+                authHeader: `Bearer ${accessToken}`,
+                authType: 'full',
+                projectId,
+            };
         }
+        if (request.body.secret_id) throw new Error('The selected Vertex AI service account was not found.');
         throw new Error('Service Account JSON is required for Vertex AI Full mode');
     }
 
@@ -127,12 +132,13 @@ export async function getAccessToken(jwtToken) {
     });
 
     if (!response.ok) {
-        const error = await response.text();
-        throw new Error(`Failed to get access token: ${error}`);
+        response.body?.destroy();
+        throw new Error(`Failed to get Vertex AI access token (HTTP ${response.status}). Check your service account.`);
     }
 
     /** @type {any} */
     const data = await response.json();
+    if (!data?.access_token) throw new Error('No Vertex AI access token was returned.');
     return data.access_token;
 }
 
@@ -165,10 +171,7 @@ export function getProjectIdFromServiceAccount(serviceAccount) {
 export async function getGoogleApiConfig(request, model, endpoint = 'generateContent') {
     const useVertexAi = request.body.api === 'vertexai' || request.body.chat_completion_source === 'vertexai';
     const isGemini4 = Boolean(getGemini4Model(model));
-    let region = String(request.body.vertexai_region || '').trim().toLowerCase() || 'us-central1';
-    if (isGemini4 && region === 'us-central1') {
-        region = 'global';
-    }
+    const region = normalizeVertexRegion(model, request.body.vertexai_region);
     const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
     const safetySettings = [...GEMINI_SAFETY, ...(useVertexAi ? VERTEX_SAFETY : [])];
 
@@ -179,8 +182,14 @@ export async function getGoogleApiConfig(request, model, endpoint = 'generateCon
     };
 
     if (useVertexAi) {
-        // Get authentication for Vertex AI
-        const { authHeader, authType } = await getVertexAIAuth(request);
+        if (!request.body.reverse_proxy && isGemini4 && !GEMINI_4_REGIONS.includes(region)) {
+            throw new Error('Choose global, us, or eu as the Vertex AI region for Gemini 4.');
+        }
+        if (!request.body.reverse_proxy && isGemini4) {
+            // A model resource name already includes a /models/ prefix.
+            model = model.split('/').pop();
+        }
+        const { authHeader, authType, projectId: serviceProjectId } = await getVertexAIAuth(request);
 
         if (authType === 'express') {
             // A publisher-only Express URL does not encode a location. Gemini 4
@@ -198,25 +207,11 @@ export async function getGoogleApiConfig(request, model, endpoint = 'generateCon
                 : `${baseUrl}/publishers/google/models/${model}:${endpoint}`;
             headers['x-goog-api-key'] = keyParam;
         } else if (authType === 'full') {
-            // Full mode: use project-specific URL with Authorization header
-            // Get project ID from Service Account JSON
-            const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
-            if (!serviceAccountJson) {
-                throw new Error('Vertex AI Service Account JSON is missing.');
-            }
-
-            let projectId;
-            try {
-                const serviceAccount = JSON.parse(serviceAccountJson);
-                projectId = getProjectIdFromServiceAccount(serviceAccount);
-            } catch (error) {
-                throw new Error('Failed to extract project ID from Service Account JSON.');
-            }
-            // Handle global region differently - no region prefix in hostname
+            // Keep the project and access token tied to the same service account.
             baseUrl = region === 'global'
                 ? 'https://aiplatform.googleapis.com/v1'
                 : `https://${region}-aiplatform.googleapis.com/v1`;
-            url = `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`;
+            url = `${baseUrl}/projects/${serviceProjectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`;
             headers['Authorization'] = authHeader;
         } else {
             // Proxy mode: use Authorization header

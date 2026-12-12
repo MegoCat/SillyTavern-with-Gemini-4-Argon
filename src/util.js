@@ -23,6 +23,7 @@ import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE } from './const
 import { serverDirectory } from './server-directory.js';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { isFirefox } from './express-common.js';
+import { forwardOllamaStream } from './generation-stream.js';
 
 /**
  * Parsed config object.
@@ -729,9 +730,10 @@ export function getImages(directoryPath, sortBy = 'name', type = MEDIA_REQUEST_T
  * @param {import('node-fetch').Response} from The Fetch API response to pipe from.
  * @param {import('express').Response} to The Express response to pipe to.
  * @param {(source: import('node:stream').Readable) => void} [observeStream] Installs the caller's stream progress and completion reporting.
+ * @param {{ollama?: boolean, redactErrors?: boolean}} [options] Convert Ollama JSON lines or omit upstream details from logs.
  * @returns {Promise<void>}
  */
-export async function forwardFetchResponse(from, to, observeStream) {
+export async function forwardFetchResponse(from, to, observeStream, { ollama = false, redactErrors = false } = {}) {
     const source = from.body;
     const socket = to.socket;
     const closeSource = () => {
@@ -758,15 +760,17 @@ export async function forwardFetchResponse(from, to, observeStream) {
     to.statusMessage = statusText;
 
     if (!from.ok) {
+        const logFailure = detail => {
+            const status = `Streaming request failed with status ${from.status}`;
+            console.warn(redactErrors ? status : `${status} ${statusText}: ${detail || 'Unknown error occurred'}`);
+        };
         try {
             const rawErrorText = await from.text();
-            const detail = rawErrorText || 'Unknown error occurred';
-
-            console.warn(`Streaming request failed with status ${from.status} ${statusText}: ${detail}`);
+            logFailure(rawErrorText);
             to.end(rawErrorText, 'utf-8');
         } catch {
             if (to.destroyed || socket?.destroyed) return;
-            console.warn(`Streaming request failed with status ${from.status} ${statusText}: Unknown error occurred`);
+            logFailure();
             to.end();
         }
 
@@ -779,25 +783,31 @@ export async function forwardFetchResponse(from, to, observeStream) {
         return;
     }
 
+    to.once('close', closeSource);
     socket.once('close', closeSource);
     try {
-        to.locals?.observeGenerationStream?.(from);
+        to.locals?.observeGenerationStream?.(from, ollama);
         observeStream?.(source);
+        if (ollama) {
+            return await forwardOllamaStream(source, to);
+        }
         const completion = finished(source, { readable: true, writable: false, cleanup: true });
         source.pipe(to);
         await completion;
         if (!observeStream) console.info('Streaming request finished');
     } catch (error) {
         closeSource();
-        if (socket.destroyed) return;
+        if (to.destroyed || socket.destroyed) return;
         if (!to.headersSent) {
             // Let the route send its error status with the matching HTTP reason phrase.
             to.statusMessage = '';
             throw error;
         }
-        console.warn('Streaming request interrupted:', error.message);
+        if (redactErrors) console.warn(`Streaming request interrupted with status ${from.status}`);
+        else console.warn('Streaming request interrupted:', error.message);
         to.destroy();
     } finally {
+        to.off('close', closeSource);
         socket.off('close', closeSource);
     }
 }

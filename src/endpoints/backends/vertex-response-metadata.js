@@ -1,6 +1,3 @@
-import { createInterface } from 'node:readline';
-import { tryParse } from '../../util.js';
-
 function isObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -23,130 +20,133 @@ function mergeFields(previous, next) {
 }
 
 function partForLog(part) {
-    if (!isObject(part)) return part;
-    const fields = { ...part };
-    delete fields.thoughtSignature;
-    delete fields.thought_signature;
+    const fields = {};
+    if (typeof part?.text === 'string') fields.text = part.text;
+    if (typeof part?.thought === 'boolean') fields.thought = part.thought;
+    if (typeof part?.functionCall?.name === 'string') fields.functionCall = { name: part.functionCall.name };
+    if (typeof part?.inlineData?.mimeType === 'string') fields.inlineData = { mimeType: part.inlineData.mimeType };
     return fields;
 }
 
-/** Keep text and media in full Google response logs, omitting the opaque signature on each part. */
+/** Retain response text in Google debug logs without signatures, tool inputs or media bytes. */
 export function googleResponseForLog(packet) {
-    if (!Array.isArray(packet?.candidates)) return packet;
+    if (!isObject(packet)) return {};
+    const result = summaryFields(packet);
+    if (!Array.isArray(packet.candidates)) return result;
     const candidates = packet.candidates.map(candidate => {
-        if (!isObject(candidate)) return candidate;
-        const fields = { ...candidate };
+        const fields = {};
+        if (typeof candidate?.finishReason === 'string') fields.finishReason = candidate.finishReason;
         for (const key of ['content', 'output']) {
-            const content = candidate[key];
-            if (Array.isArray(content?.parts)) {
-                fields[key] = { ...content, parts: content.parts.map(partForLog) };
-            }
+            const content = candidate?.[key];
+            if (typeof content === 'string') fields[key] = content;
+            if (Array.isArray(content?.parts)) fields[key] = { parts: content.parts.map(partForLog) };
         }
         return fields;
     });
-    return { ...packet, candidates };
+    return { ...result, candidates };
 }
 
-function partMetadata(part) {
-    const fields = partForLog(part);
-    if (!isObject(fields)) return fields;
-    if (typeof part.text === 'string') delete fields.text;
-    if (typeof part.inlineData?.data === 'string') {
-        fields.inlineData = { ...part.inlineData };
-        delete fields.inlineData.data;
+// Keep the default format predictable even when a provider adds new fields.
+const tokenFields = [
+    'promptTokenCount', 'cachedContentTokenCount', 'candidatesTokenCount',
+    'toolUsePromptTokenCount', 'thoughtsTokenCount', 'totalTokenCount',
+];
+
+function summaryFields(packet) {
+    const fields = {};
+    for (const key of ['responseId', 'modelVersion', 'createTime']) {
+        if (typeof packet[key] === 'string') fields[key] = packet[key].slice(0, 256);
     }
-    return Object.keys(fields).length ? fields : undefined;
+    const usage = packet.usageMetadata;
+    if (isObject(usage)) {
+        const counts = tokenFields.filter(key => Number.isSafeInteger(usage[key]) && usage[key] >= 0);
+        if (counts.length) fields.usageMetadata = Object.fromEntries(counts.map(key => [key, usage[key]]));
+    }
+    if (typeof packet.promptFeedback?.blockReason === 'string') {
+        fields.promptFeedback = { blockReason: packet.promptFeedback.blockReason.slice(0, 64) };
+    }
+    return fields;
 }
 
-/** Collect provider metadata for the terminal, omitting chat text, thought signatures and inline media bytes. */
+// Filter fields before merging streamed updates. Never accumulate reply text or
+// large provider payloads simply to truncate them when a request finishes.
+const privateFields = /signature|secret|password|api_?key|authorization|args|arguments|parameters|search|quer(y|ies)|grounding|citation|logprobs|url|uri$|inline_?data|file_?data|response$|^(?:text|prompt|data|content|output|parts|error|message|finishMessage|token|code|executableCode|codeExecutionResult)$/i;
+export const MAX_METADATA_CHARS = 8192;
+
+function details(value, budget, depth = 0) {
+    if (++budget.items > 128 || depth > 5) return;
+    if (typeof value === 'string') return value.slice(0, 256);
+    if (Array.isArray(value)) return value.slice(0, 12).map(item => details(item, budget, depth + 1));
+    if (!isObject(value)) return value;
+    const entries = [];
+    for (const key of Object.keys(value)) {
+        if (budget.items >= 128 || entries.length >= 32) break;
+        if (key.length > 64 || privateFields.test(key)) continue;
+        const field = details(value[key], budget, depth + 1);
+        if (field !== undefined) entries.push([key, field]);
+    }
+    return Object.fromEntries(entries);
+}
+
+/** Sparse updates from one Vertex request. Keep a bounded copy for logging only. */
 export class VertexResponseMetadata {
-    /** @type {Record<string, any>} */
     fields = {};
     candidates = new Map();
 
+    constructor(detailed = false) {
+        this.detailed = detailed;
+    }
+
     add(packet) {
-        if (!isObject(packet)) return false;
-        if (!Array.isArray(packet.candidates)) {
-            if (Object.hasOwn(packet, 'candidates')) this.candidates.clear();
-            this.fields = mergeFields(this.fields, packet);
-            return true;
-        }
-        const { candidates, ...fields } = packet;
+        if (!isObject(packet)) return;
+        const { candidates, ...rest } = packet;
+        const budget = { items: 0 };
+        const fields = this.detailed ? details(rest, budget) : summaryFields(packet);
         this.fields = mergeFields(this.fields, fields);
-        if (!candidates.length) this.fields.candidates = [];
-        else delete this.fields.candidates;
-        for (const [position, candidate] of candidates.entries()) {
-            const index = candidate?.index ?? position;
+        const items = Array.isArray(candidates) ? candidates.slice(0, 8) : [];
+        for (const [position, candidate] of items.entries()) {
+            if (!isObject(candidate)) continue;
+            const index = Number.isSafeInteger(candidate.index) ? candidate.index : position;
+            if (this.candidates.size >= 8 && !this.candidates.has(index)) continue;
             const entry = this.candidates.get(index) ?? { fields: {}, parts: new Map() };
             this.candidates.set(index, entry);
-            if (!isObject(candidate)) {
-                entry.fields = candidate;
-                entry.parts.clear();
-                continue;
-            }
-            const fields = { ...candidate };
-            for (const key of ['content', 'output']) {
-                if (!Object.hasOwn(fields, key)) continue;
-                const content = fields[key];
-                if (typeof content === 'string') delete fields[key];
-                if (!Array.isArray(content?.parts)) {
-                    if (content === null || (isObject(content) && Object.hasOwn(content, 'parts'))) entry.parts.delete(key);
-                    continue;
-                }
-                const { parts, ...attributes } = content;
-                if (Object.keys(attributes).length) fields[key] = attributes;
-                else delete fields[key];
-                // Part positions restart in each SSE event. Keep distinct metadata from any part.
-                for (const part of parts) {
-                    const meta = partMetadata(part);
-                    if (meta === undefined) continue;
-                    if (!entry.parts.has(key)) entry.parts.set(key, new Map());
-                    entry.parts.get(key).set(metadataKey(meta), meta);
+            if (this.detailed) {
+                entry.fields = mergeFields(entry.fields, details(candidate, budget) ?? {});
+                for (const key of ['content', 'output']) {
+                    if (!Array.isArray(candidate[key]?.parts)) continue;
+                    // Part positions restart in each event. Keep distinct metadata once.
+                    const parts = entry.parts.get(key) ?? new Map();
+                    for (const part of candidate[key].parts) {
+                        if (parts.size >= 12 || budget.items >= 128) break;
+                        const meta = details(part, budget);
+                        if (isObject(meta) && Object.keys(meta).length) parts.set(metadataKey(meta), meta);
+                    }
+                    if (parts.size) entry.parts.set(key, parts);
                 }
             }
-            entry.fields = mergeFields(entry.fields, fields);
+            if (Number.isSafeInteger(candidate.index)) entry.fields.index = index;
+            if (typeof candidate.finishReason === 'string') entry.fields.finishReason = candidate.finishReason.slice(0, 64);
         }
-        return true;
+        // An unbounded sequence of distinct SSE keys can exceed per-event limits.
+        if (this.detailed && JSON.stringify(this.snapshot()).length > MAX_METADATA_CHARS) {
+            this.fields = { ...summaryFields(this.fields), truncated: true };
+            for (const entry of this.candidates.values()) {
+                entry.fields = { index: entry.fields.index, finishReason: entry.fields.finishReason };
+                entry.parts.clear();
+            }
+            this.detailed = false;
+        }
     }
 
     snapshot() {
         const result = { ...this.fields };
         const candidates = [];
         for (const entry of this.candidates.values()) {
-            if (!isObject(entry.fields)) {
-                candidates.push(entry.fields);
-                continue;
-            }
             const candidate = { ...entry.fields };
-            for (const [key, parts] of entry.parts) {
-                candidate[key] = { ...candidate[key], parts: [...parts.values()] };
-            }
-            candidates.push(candidate);
+            for (const [key, parts] of entry.parts) candidate[key] = { parts: [...parts.values()] };
+            if (Object.keys(candidate).length) candidates.push(candidate);
         }
-        if (candidates.some(candidate => !isObject(candidate) || Object.keys(candidate).length)) result.candidates = candidates;
+        if (candidates.length) result.candidates = candidates;
         return result;
-    }
-
-    observeStream(source) {
-        const reader = createInterface({ input: source, crlfDelay: Infinity, terminal: false });
-        let data = [];
-        let firstLine = true;
-        const dispatch = () => {
-            if (!data.length) return;
-            const payload = data.join('\n');
-            data = [];
-            if (payload.trim() !== '[DONE]') this.add(tryParse(payload));
-        };
-        reader.on('line', line => {
-            if (firstLine) {
-                line = line.replace(/^\uFEFF/, '');
-                firstLine = false;
-            }
-            if (!line) dispatch();
-            else if (line.startsWith('data:')) data.push(line.slice(line[5] === ' ' ? 6 : 5));
-        });
-        reader.once('close', dispatch);
-        // The existing stream handler owns errors and cancellation. Drop any incomplete event.
-        reader.on('error', () => { data = []; reader.close(); });
     }
 }

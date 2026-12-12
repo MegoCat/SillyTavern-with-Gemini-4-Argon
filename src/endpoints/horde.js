@@ -6,6 +6,7 @@ import { readSecret, SECRET_KEYS } from './secrets.js';
 import { getTermuxNotifier } from '../termux-notifications.js';
 
 const ANONYMOUS_KEY = '0000000000';
+const TEXT_REQUEST_TIMEOUT = 30000;
 const HORDE_TEXT_MODEL_METADATA_URL = 'https://raw.githubusercontent.com/db0/AI-Horde-text-model-reference/main/db.json';
 const cache = new Cache(60 * 1000);
 export const router = express.Router();
@@ -142,18 +143,19 @@ router.post('/status', async (_, response) => {
     }
 });
 
+async function cancelTextTask(taskId, agent) {
+    const fetchResult = await fetch(`https://aihorde.net/api/v2/generate/text/status/${taskId}`, {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(TEXT_REQUEST_TIMEOUT),
+        headers: { 'Client-Agent': agent },
+    });
+    return await fetchResult.json();
+}
+
 router.post('/cancel-task', async (request, response) => {
     try {
         const taskId = request.body.taskId;
-        const agent = await getClientAgent();
-        const fetchResult = await fetch(`https://aihorde.net/api/v2/generate/text/status/${taskId}`, {
-            method: 'DELETE',
-            headers: {
-                'Client-Agent': agent,
-            },
-        });
-
-        const data = await fetchResult.json();
+        const data = await cancelTextTask(taskId, await getClientAgent());
         console.info(`Cancelled Horde task ${taskId}`);
         return response.send(data);
     } catch (error) {
@@ -168,17 +170,32 @@ router.post('/task-status', async (request, response) => {
         const taskId = request.body.taskId;
         const agent = await getClientAgent();
         const fetchResult = await fetch(`https://aihorde.net/api/v2/generate/text/status/${taskId}`, {
+            signal: AbortSignal.timeout(TEXT_REQUEST_TIMEOUT),
             headers: {
                 'Client-Agent': agent,
             },
         });
 
-        const data = await fetchResult.json();
-        console.info(`Horde task ${taskId} status:`, data);
-        if (data?.faulted === true || data?.is_possible === false) {
+        if (!fetchResult.ok) {
+            fetchResult.body?.destroy();
             notify?.('failed');
-        } else if (data?.done && Array.isArray(data.generations) && data.generations.length) {
+            return response.sendStatus(fetchResult.status >= 400 ? fetchResult.status : 502);
+        }
+        const data = await fetchResult.json();
+        if (!data || data.error) {
+            notify?.('failed');
+            return response.sendStatus(502);
+        }
+        if (data.faulted === true || data.is_possible === false) {
+            notify?.('failed');
+        } else if (data.done) {
+            if (!Array.isArray(data.generations) || !data.generations[0]?.text?.trim()) {
+                notify?.('failed');
+                return response.status(502).send({ faulted: true, done: true });
+            }
             notify?.('completed');
+        } else if (request.body.lastPoll === true) {
+            notify?.('failed');
         }
         return response.send(data);
     } catch (error) {
@@ -190,14 +207,13 @@ router.post('/task-status', async (request, response) => {
 
 router.post('/generate-text', async (request, response) => {
     const notify = getTermuxNotifier(request);
-    const apiKey = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
     const url = 'https://aihorde.net/api/v2/generate/text/async';
-    const agent = await getClientAgent();
-
-    console.debug(request.body);
     try {
+        const apiKey = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
+        const agent = await getClientAgent();
         const result = await fetch(url, {
             method: 'POST',
+            signal: AbortSignal.timeout(TEXT_REQUEST_TIMEOUT),
             body: JSON.stringify(request.body),
             headers: {
                 'Content-Type': 'application/json',
@@ -214,7 +230,15 @@ router.post('/generate-text', async (request, response) => {
         }
 
         const data = await result.json();
-        if (data?.error) notify?.('failed');
+        // A user may stop before the browser learns which task to cancel.
+        if (request.socket.destroyed || response.destroyed) {
+            if (data?.id) await cancelTextTask(data.id, agent);
+            return;
+        }
+        if (data?.error || !data?.id) {
+            notify?.('failed');
+            return response.send({ error: data?.error || true });
+        }
         return response.send(data);
     } catch (error) {
         console.error(error);

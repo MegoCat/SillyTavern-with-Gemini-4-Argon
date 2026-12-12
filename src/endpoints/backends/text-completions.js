@@ -1,4 +1,3 @@
-import { Readable } from 'node:stream';
 import fetch from 'node-fetch';
 import express from 'express';
 import _ from 'lodash';
@@ -18,59 +17,6 @@ import { setAdditionalHeaders } from '../../additional-headers.js';
 import { createHash } from 'node:crypto';
 
 export const router = express.Router();
-
-/**
- * Special boy's steaming routine. Wrap this abomination into proper SSE stream.
- * @param {import('node-fetch').Response} jsonStream JSON stream
- * @param {import('express').Request} request Express request
- * @param {import('express').Response} response Express response
- * @returns {Promise<any>} Nothing valuable
- */
-async function parseOllamaStream(jsonStream, request, response) {
-    try {
-        if (!jsonStream.body) {
-            throw new Error('No body in the response');
-        }
-
-        response.locals.observeGenerationStream?.(jsonStream, true);
-        let partialData = '';
-        jsonStream.body.on('data', (data) => {
-            const chunk = data.toString();
-            partialData += chunk;
-            while (true) {
-                let json;
-                try {
-                    json = JSON.parse(partialData);
-                } catch (e) {
-                    break;
-                }
-                const text = json.response || '';
-                const thinking = json.thinking || '';
-                const chunk = { choices: [{ text, thinking }] };
-                response.write(`data: ${JSON.stringify(chunk)}\n\n`);
-                partialData = '';
-            }
-        });
-
-        request.socket.on('close', function () {
-            if (jsonStream.body instanceof Readable) jsonStream.body.destroy();
-            response.end();
-        });
-
-        jsonStream.body.on('end', () => {
-            console.info('Streaming request finished');
-            response.write('data: [DONE]\n\n');
-            response.end();
-        });
-    } catch (error) {
-        console.error('Error forwarding streaming response:', error);
-        if (!response.headersSent) {
-            return response.status(500).send({ error: true });
-        } else {
-            return response.end();
-        }
-    }
-}
 
 /**
  * Abort KoboldCpp generation request.
@@ -282,14 +228,14 @@ router.post('/generate', async function (request, response) {
         const baseUrl = request.body.api_server;
         console.debug(request.body);
 
+        if (response.destroyed) return;
         const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', async function () {
+        response.once('close', async function () {
+            if (response.writableFinished) return;
+            controller.abort();
             if (request.body.api_type === TEXTGEN_TYPES.KOBOLDCPP && !response.writableEnded) {
                 await abortKoboldCppRequest(request, trimV1(baseUrl));
             }
-
-            controller.abort();
         });
 
         let url = trimV1(baseUrl);
@@ -399,13 +345,9 @@ router.post('/generate', async function (request, response) {
             });
         }
 
-        if (request.body.api_type === TEXTGEN_TYPES.OLLAMA && request.body.stream) {
-            const stream = await fetch(url, args);
-            parseOllamaStream(stream, request, response);
-        } else if (request.body.stream) {
+        if (request.body.stream) {
             const completionsStream = await fetch(url, args);
-            // Pipe remote SSE stream to Express response
-            await forwardFetchResponse(completionsStream, response);
+            await forwardFetchResponse(completionsStream, response, undefined, { ollama: apiType === TEXTGEN_TYPES.OLLAMA });
         } else {
             const completionsReply = await fetch(url, args);
 
@@ -430,11 +372,15 @@ router.post('/generate', async function (request, response) {
             }
         }
     } catch (error) {
+        if (response.destroyed) return;
         const status = error?.status ?? error?.code ?? 'UNKNOWN';
         const text = error?.error ?? error?.statusText ?? error?.message ?? 'Unknown error on /generate endpoint';
         let value = { error: true, status: status, response: text };
         console.error('Endpoint error:', error);
 
+        if (request.body.stream && !response.headersSent) {
+            return response.status(502).send({ error: { message: text } });
+        }
         return !response.headersSent
             ? response.send(value)
             : response.end();

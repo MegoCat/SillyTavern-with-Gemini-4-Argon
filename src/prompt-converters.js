@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { getConfigValue, tryParse } from './util.js';
-import { getGemini4Model } from '../public/scripts/util/gemini.js';
+import { getGemini4Model, getGemini4ThinkingLevel } from '../public/scripts/util/gemini.js';
 
 const PROMPT_PLACEHOLDER = getConfigValue('promptPlaceholder', 'Let\'s get started.');
 
@@ -558,7 +558,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                             name: toolCall.function.name,
                             args: tryParse(toolCall.function.arguments) ?? toolCall.function.arguments,
                         },
-                        ...(toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
+                        ...(message.role === 'model' && toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
                     });
 
                     toolNameMap[toolCall.id] = toolCall.function.name;
@@ -578,13 +578,13 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
         });
 
         // https://ai.google.dev/gemini-api/docs/gemini-3#migrating_from_other_models
-        // Neon returns its text signature on the final text part of a model turn.
-        if (isGemini3Or4 || /gemini-2\.5/.test(model)) {
-            const finalText = isNeon && message.role === 'model' ? parts.findLast(part => typeof part.text === 'string') : null;
-            const needsImageSignature = isGemini3Or4 && /-image/.test(model) && message.role === 'model';
+        // History stores a single text signature. Keep it on the final text part
+        // of the model message, never on a prefill converted to a user turn.
+        if (message.role === 'model' && (isGemini3Or4 || /gemini-2\.5/.test(model))) {
+            const finalText = parts.findLast(part => typeof part.text === 'string');
+            const needsImageSignature = isGemini3Or4 && /-image/.test(model);
             for (const part of parts) {
-                const signText = isNeon ? part === finalText : typeof part.text === 'string';
-                if (enableThoughtSignatures && message.signature && signText) {
+                if (enableThoughtSignatures && message.signature && part === finalText) {
                     part.thoughtSignature = message.signature;
                 } else if (needsImageSignature && (typeof part.text === 'string' || part.inlineData)) {
                     part.thoughtSignature = skipSignatureMagic;
@@ -595,23 +595,17 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
         // merge consecutive messages with the same role
         const previousTurn = contents.at(-1);
         const continuesTurn = index > 0 && previousTurn.role === message.role;
-        if (continuesTurn && isNeon && message.role === 'model') {
-            // Keep signed model parts intact when combining adjacent history messages.
-            previousTurn.parts.push(...parts);
-        } else if (continuesTurn) {
-            parts.forEach((part) => {
-                if (part.text) {
-                    const textPart = previousTurn.parts.find(p => typeof p.text === 'string');
-                    if (textPart) {
-                        textPart.text += '\n\n' + part.text;
-                    } else {
-                        previousTurn.parts.push(part);
-                    }
-                }
-                if (part.inlineData || part.functionCall || part.functionResponse || part.thoughtSignature || part.mediaResolution) {
+        if (continuesTurn) {
+            const preserveParts = isNeon && message.role === 'model';
+            for (const part of parts) {
+                const last = previousTurn.parts.at(-1);
+                // Each signed part must be replayed exactly once and unchanged.
+                if (!preserveParts && part.text && typeof last?.text === 'string' && !last.thoughtSignature && !part.thoughtSignature) {
+                    last.text += '\n\n' + part.text;
+                } else {
                     previousTurn.parts.push(part);
                 }
-            });
+            }
         } else {
             contents.push({
                 role: message.role,
@@ -622,7 +616,8 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
 
     // Parallel calls can arrive in adjacent messages. Apply signatures to the completed turn.
     if (isGemini3Or4) {
-        for (const { parts } of contents) {
+        for (const { role, parts } of contents) {
+            if (role !== 'model') continue;
             const calls = parts.filter(part => part.functionCall);
             for (const [index, call] of calls.entries()) {
                 if (isNeon && index > 0) {
@@ -1195,7 +1190,7 @@ export function calculateClaudeBudgetTokens(maxTokens, reasoningEffort, stream, 
  * @returns {number|string|null} Budget tokens
  */
 export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
-    const gemini4Model = getGemini4Model(model);
+    if (getGemini4Model(model)) return getGemini4ThinkingLevel(model, reasoningEffort);
 
     function getFlashBudget() {
         let budgetTokens = 0;
@@ -1281,11 +1276,7 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
 
     function getThinkingLevel() {
         // https://ai.google.dev/gemini-api/docs/models/gemini-3.7-flash
-        const noMinimalThinking = Boolean(gemini4Model) || /gemini-3\.[78]-flash/.test(model);
-        // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-neon
-        if (gemini4Model === 'gemini-4-neon' && [REASONING_EFFORT.max, 'xhigh'].includes(reasoningEffort)) {
-            return 'xhigh';
-        }
+        const noMinimalThinking = /gemini-3\.[78]-flash/.test(model);
         switch (reasoningEffort) {
             case REASONING_EFFORT.auto:
                 return null;
@@ -1327,7 +1318,7 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return getGemini3ProBudget();
     }
 
-    if (gemini4Model || /gemini-3[.\d]*-flash/.test(model)) {
+    if (/gemini-3[.\d]*-flash/.test(model)) {
         return getThinkingLevel();
     }
 

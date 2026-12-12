@@ -380,6 +380,9 @@ gemini:
   apiVersion: 'v1beta'
   # Adds thought signatures to requests (if available). Only for Gemini 3 and above.
   thoughtSignatures: true
+  # Vertex Express terminal output. compact prints one summary, standard includes
+  # live timing, and detailed also logs bounded, filtered provider metadata.
+  vertexExpressLogMode: standard
   # Enables caching of the system prompt (if supported). Only for OpenRouter.
   # -- IMPORTANT! --
   # Use only when the prompt before the chat history is static and doesn't change between requests

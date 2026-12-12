@@ -1,13 +1,15 @@
 import childProcess from 'node:child_process';
-import { createInterface } from 'node:readline';
+import { allowsToolCalls, createGenerationResult } from '../public/scripts/util/generation-result.js';
+import { observeGenerationStream } from './generation-stream.js';
 import { CHAT_COMPLETION_SOURCES } from './constants.js';
 
 const messages = {
     completed: 'AI 回复已就绪。',
     failed: 'AI 回复生成失败，请打开酒馆查看。',
+    test: 'Termux 测试通知。',
 };
 
-function sendTermuxNotification(status) {
+function sendTermuxNotification(status, callback = undefined) {
     if (!Object.hasOwn(messages, status)) return;
     childProcess.execFile('termux-notification', ['--title', 'SillyTavern', '--content', messages[status]], { timeout: 5000 }, (error) => {
         if (error) {
@@ -15,61 +17,71 @@ function sendTermuxNotification(status) {
                 ? 'Install the Termux:API app and the termux-api package.'
                 : error.message);
         }
+        callback?.(error);
     }).stdin?.end();
+}
+
+// Keep only opaque identifiers and status, never prompts, results or tool arguments.
+const generations = new Map();
+const tabs = new Map();
+
+function remember(map, key, value) {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > 1024) map.delete(map.keys().next().value);
+}
+
+function userKey(request, header) {
+    const id = request.headers[header];
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(id)) return;
+    return `${request.user?.profile?.handle ?? ''}:${id}`;
+}
+
+// An earlier keepalive POST may arrive after the user has already returned.
+function updateVisibility(request) {
+    const key = userKey(request, 'x-st-termux-tab');
+    if (!key) return;
+    const revision = Number(request.headers['x-st-termux-revision']);
+    const tab = tabs.get(key) ?? { revision: -1, hidden: false };
+    if (Number.isSafeInteger(revision) && revision > tab.revision) {
+        tab.revision = revision;
+        tab.hidden = request.headers['x-st-termux-hidden'] === '1';
+        remember(tabs, key, tab);
+    }
+    return tab;
 }
 
 /** Only interactive generation requests from a user who enabled the setting opt in. */
 export function getTermuxNotifier(request) {
-    return request.headers['x-st-termux-notify'] === '1' ? sendTermuxNotification : undefined;
+    if (request.headers['x-st-termux-notify'] !== '1') return;
+    const id = userKey(request, 'x-st-termux-id');
+    const tab = updateVisibility(request);
+    let reported = false;
+    return status => {
+        if (reported || request.socket.destroyed || generations.get(id) === 'done') return;
+        reported = true;
+        if (id) remember(generations, id, status === 'tool' ? 'tool' : 'done');
+        if (status === 'tool' || (tab && !tab.hidden)) return;
+        sendTermuxNotification(status);
+    };
 }
 
-function isErrorPayload(data) {
-    return !data || data.error || data.type === 'error' || data.promptFeedback?.blockReason
-        || data.choices?.[0]?.finish_reason === 'error';
-}
-
-/** Observe one SSE event at a time. Ollama supplies one JSON object per line. */
-function observeStream(source, jsonLines, onPayload, onError) {
-    const lines = createInterface({ input: source, crlfDelay: Infinity });
-    let data = [];
-    let firstLine = true;
-    const consume = (value) => {
-        if (!value.trim()) return;
-        if (value.trim() === '[DONE]') return onPayload('[DONE]');
-        try {
-            onPayload(JSON.parse(value));
-        } catch {
-            onPayload(null);
-        }
-    };
-    const dispatch = () => {
-        if (data.length) consume(data.join('\n'));
-        data = [];
-    };
-    lines.on('line', line => {
-        if (firstLine) {
-            line = line.replace(/^\uFEFF/, '');
-            firstLine = false;
-        }
-        if (jsonLines) {
-            if (line) consume(line);
-        } else if (!line) {
-            dispatch();
-        } else if (line.startsWith('data:')) {
-            data.push(line.slice(5).trimStart());
-        } else if (line.startsWith('event:') && line.slice(6).trim() === 'error') {
-            onPayload(null);
-        }
+/** Register after authentication. Clients cannot supply the notification text. */
+export function setupTermuxEndpoints(app) {
+    app.post('/api/termux/visibility', (request, response) => {
+        updateVisibility(request);
+        response.sendStatus(204);
     });
-    lines.once('close', dispatch);
-    // node-fetch can emit an abort error again while destroying the response body.
-    lines.on('error', onError);
-    source.once('close', () => {
-        if (!source.readableEnded) {
-            data = [];
-            lines.close();
-            onError();
-        }
+    app.post('/api/termux/tool-failed', (request, response) => {
+        const id = userKey(request, 'x-st-termux-id');
+        if (id && generations.get(id) === 'tool') getTermuxNotifier(request)?.('failed');
+        response.sendStatus(204);
+    });
+    app.post('/api/termux/test', (_request, response) => {
+        sendTermuxNotification('test', error => {
+            if (error) return response.status(503).json({ error: error.code === 'ENOENT' ? 'missing' : 'failed' });
+            response.sendStatus(204);
+        });
     });
 }
 
@@ -78,46 +90,26 @@ export function observeGenerationResponse(request, response, next) {
     const notify = getTermuxNotifier(request);
     if (!notify) return next();
 
-    const geminiStream = request.body?.stream && [CHAT_COMPLETION_SOURCES.VERTEXAI, CHAT_COMPLETION_SOURCES.MAKERSUITE].includes(request.body.chat_completion_source);
-    let received = false;
-    let failed = false;
-    let notified = false;
-    // Gemini may close cleanly after partial text or send a finish reason with no reply.
-    let waitingForFinishReason = geminiStream;
-    const report = (status) => {
-        if (notified || request.socket.destroyed) return;
-        notified = true;
-        notify(status);
-    };
-    const onPayload = (data) => {
-        if (data === '[DONE]') {
-            waitingForFinishReason = false;
-            return;
-        }
-        if (geminiStream) {
-            const candidate = data?.candidates?.[0];
-            if (candidate?.finishReason) waitingForFinishReason = false;
-            received ||= Boolean(candidate?.content?.parts?.length || candidate?.output);
-        } else {
-            received = true;
-        }
-        if (isErrorPayload(data)) failed = true;
-    };
+    const source = request.body?.chat_completion_source;
+    const canCallTools = allowsToolCalls(request.body);
+    let result = createGenerationResult();
     const json = response.json;
     response.json = function (body) {
-        onPayload(body);
+        result.add(body);
         return json.call(this, body);
     };
     response.locals.observeGenerationStream = (upstream, jsonLines = false) => {
-        if (!upstream.ok) {
-            failed = true;
-            return;
-        }
-        observeStream(upstream.body, jsonLines, onPayload, () => report('failed'));
+        if (!upstream.ok) return;
+        result = createGenerationResult({
+            gemini: [CHAT_COMPLETION_SOURCES.VERTEXAI, CHAT_COMPLETION_SOURCES.MAKERSUITE].includes(source),
+            openai: [CHAT_COMPLETION_SOURCES.OPENAI, CHAT_COMPLETION_SOURCES.AZURE_OPENAI].includes(source),
+            ollama: jsonLines,
+        });
+        observeGenerationStream(upstream.body, { onPayload: result.add, onError: () => notify('failed'), ollama: jsonLines });
     };
     response.once('finish', () => {
-        const completed = received && !failed && !waitingForFinishReason && response.statusCode < 400;
-        report(completed ? 'completed' : 'failed');
+        const outcome = response.statusCode >= 400 ? 'failed' : result.outcome({ allowTools: canCallTools });
+        notify(outcome === 'incomplete' ? 'failed' : outcome);
     });
     next();
 }
