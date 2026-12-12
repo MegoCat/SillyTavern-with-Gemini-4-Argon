@@ -237,6 +237,18 @@ export function resolveSecretKey() {
 }
 
 /**
+ * Older Vertex profiles stored the selected secret but no authentication mode.
+ * @param {string} id Secret ID
+ * @returns {'express'|'full'|undefined} Mode associated with the stored credential
+ */
+export function getVertexAuthModeForSecret(id) {
+    if (!id) return undefined;
+    if (secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT]?.some(secret => secret.id === id)) return 'full';
+    if (secret_state[SECRET_KEYS.VERTEXAI]?.some(secret => secret.id === id)) return 'express';
+    return undefined;
+}
+
+/**
  * Gets the label of a secret by its ID.
  * @param {string} id The ID of the secret to find.
  * @returns {string} The label of the secret with the given ID, or an empty string if not found.
@@ -406,7 +418,7 @@ export async function deleteSecret(key, id) {
 
 /**
  * Reads the current state of secrets from the server.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether the local state was refreshed.
  */
 export async function readSecretState() {
     try {
@@ -419,10 +431,12 @@ export async function readSecretState() {
             secret_state = await response.json();
             updateSecretDisplay();
             updateInputDataLists();
+            return true;
         }
     } catch {
         console.error('Could not read secrets file');
     }
+    return false;
 }
 
 /**
@@ -455,6 +469,7 @@ export async function findSecret(key, id) {
  * Changes the active value for a given secret key.
  * @param {string} key Secret key to rotate
  * @param {string} id ID of the secret to rotate
+ * @returns {Promise<boolean>} Whether the server accepted the request and the local state was refreshed.
  */
 export async function rotateSecret(key, id) {
     try {
@@ -465,14 +480,16 @@ export async function rotateSecret(key, id) {
         });
 
         if (response.ok) {
-            await readSecretState();
+            const refreshed = await readSecretState();
             // Force reconnection to the API with the new key
             $('#main_api').trigger('change');
             await eventSource.emit(event_types.SECRET_ROTATED, key);
+            return refreshed;
         }
     } catch (error) {
         console.error(`Could not rotate secret value: ${key}`, error);
     }
+    return false;
 }
 
 /**

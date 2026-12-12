@@ -147,6 +147,7 @@ export const power_user = {
     play_message_sound: false,
     play_sound_unfocused: true,
     termux_notifications: false,
+    termux_background_only: false,
     auto_save_msg_edits: false,
     confirm_message_delete: true,
 
@@ -1703,6 +1704,7 @@ export async function loadPowerUserSettings(settings, data) {
     $('#play_message_sound').prop('checked', power_user.play_message_sound);
     $('#play_sound_unfocused').prop('checked', power_user.play_sound_unfocused);
     $('#termux_notifications').prop('checked', power_user.termux_notifications);
+    $('#termux_background_only').prop('checked', power_user.termux_background_only).prop('disabled', !power_user.termux_notifications);
     $('#never_resize_avatars').prop('checked', power_user.never_resize_avatars);
     $('#show_card_avatar_urls').prop('checked', power_user.show_card_avatar_urls);
     $('#auto_save_msg_edits').prop('checked', power_user.auto_save_msg_edits);
@@ -3556,7 +3558,31 @@ jQuery(() => {
 
     $('#termux_notifications').on('input', function () {
         power_user.termux_notifications = !!$(this).prop('checked');
+        $('#termux_background_only').prop('disabled', !power_user.termux_notifications);
         saveSettingsDebounced();
+    });
+
+    $('#termux_background_only').on('input', function () {
+        power_user.termux_background_only = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+
+    $('#termux_test_notification').on('click', async function () {
+        $(this).prop('disabled', true);
+        try {
+            const response = await fetch('/api/termux/test', { method: 'POST', headers: getRequestHeaders() });
+            if (response.ok) {
+                toastr.success(t`Test sent. Check the Android device running SillyTavern.`);
+            } else if ((await response.json()).error === 'missing') {
+                toastr.error(t`Install the Termux:API app and the termux-api package.`);
+            } else {
+                toastr.error(t`Check Termux:API and Android notification permissions.`);
+            }
+        } catch {
+            toastr.error(t`Could not reach SillyTavern to test Termux notifications.`);
+        } finally {
+            $(this).prop('disabled', false);
+        }
     });
 
     $('#auto_save_msg_edits').on('input', function () {

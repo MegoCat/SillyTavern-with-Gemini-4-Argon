@@ -18,6 +18,7 @@ test('selects Neon in Vertex Express and sends maximum effort with thought summa
         const { extractReasoningSignatureFromData } = await import('/scripts/reasoning.js');
         $('#chat_completion_source').val('vertexai').trigger('change');
         $('#vertexai_auth_mode').val('express').trigger('change');
+        $('#vertexai_express_project_id').val('test-project').trigger('input');
         $('#vertexai_express_retry_429').prop('checked', false).trigger('input');
         $('#vertexai_region').val('us-central1').trigger('input');
         $('#model_vertexai_select').val('gemini-4-neon').trigger('change');

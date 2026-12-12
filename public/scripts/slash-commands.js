@@ -1,4 +1,5 @@
 import { Fuse, DOMPurify } from '../lib.js';
+import { getVertexRegion } from './util/gemini.js';
 import { canUseNegativeLookbehind, copyText, findPersona, flashHighlight, resolveAvatarData } from './utils.js';
 
 import {
@@ -6659,14 +6660,11 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
 
     const isCurrentlyVertexAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
     if (api === chat_completion_sources.VERTEXAI || (!api && isCurrentlyVertexAI)) {
-        const defaultRegion = 'us-central1';
-        const permittedValues = Array
-            .from(document.querySelectorAll('#vertexai_region_suggestions option'))
-            .map(e => e instanceof HTMLOptionElement ? e.value : '')
-            .filter(x => x);
+        const input = /** @type {HTMLInputElement} */ (document.getElementById('vertexai_region'));
+        const permittedValues = Array.from(input.list?.options ?? [], option => option.value);
 
         if (!url) {
-            return oai_settings.vertexai_region || defaultRegion;
+            return getVertexRegion(oai_settings);
         }
 
         if (!permittedValues.includes(url)) {
@@ -6678,13 +6676,13 @@ async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false'
             return '';
         }
 
-        $('#vertexai_region').val(url).trigger('input');
+        $('#vertexai_region').val(url).trigger('change');
 
         if (autoConnect) {
             $('#api_button_openai').trigger('click');
         }
 
-        return oai_settings.vertexai_region || defaultRegion;
+        return getVertexRegion(oai_settings);
     }
 
     const isCurrentlyPollinations = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS;

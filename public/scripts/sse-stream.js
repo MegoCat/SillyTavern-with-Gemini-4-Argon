@@ -26,10 +26,10 @@ class EventSourceStream {
             for (const eventChunk of events) {
                 let eventType = '';
                 // Split up by single newlines.
-                const lines = eventChunk.split(/\n|\r|\r\n/g);
+                const lines = eventChunk.split(/\r\n|\r|\n/g);
                 let eventData = '';
                 for (const line of lines) {
-                    const lineMatch = /([^:]+)(?:: ?(.*))?/.exec(line);
+                    const lineMatch = /^([^:]+)(?:: ?(.*))?$/.exec(line);
                     if (lineMatch) {
                         const field = lineMatch[1];
                         const value = lineMatch[2] || '';
@@ -53,8 +53,8 @@ class EventSourceStream {
 
 
                 // https://html.spec.whatwg.org/multipage/server-sent-events.html#dispatchMessage
-                // Skip the event if the data buffer is the empty string.
-                if (eventData === '') continue;
+                // Some providers signal an error with an event name alone.
+                if (eventData === '' && eventType !== 'error') continue;
 
                 if (eventData[eventData.length - 1] === '\n') {
                     eventData = eventData.slice(0, -1);
@@ -70,6 +70,14 @@ class EventSourceStream {
             transform(chunk, controller) {
                 streamBuffer += chunk;
                 processChunk(controller);
+            },
+            flush(controller) {
+                // A clean EOF can terminate the last data line without a blank line.
+                // On transport failure flush is not called.
+                if (streamBuffer) {
+                    streamBuffer += '\n\n';
+                    processChunk(controller);
+                }
             },
         });
 
@@ -148,40 +156,34 @@ async function* parseStreamData(json) {
         }
         return;
     } else if (Array.isArray(json.candidates)) {
-        // Google VertexAI / AI Studio
-        for (let i = 0; i < json.candidates.length; i++) {
-            const isNotPrimary = json.candidates?.[0]?.index > 0;
-            const hasToolCalls = json?.candidates?.[0]?.content?.parts?.some(p => p?.functionCall);
-            const hasInlineData = json?.candidates?.[0]?.content?.parts?.some(p => p?.inlineData);
-            if (isNotPrimary || json.candidates.length === 0) {
-                return null;
-            }
-            if (hasToolCalls || hasInlineData) {
-                yield { data: json, chunk: '' };
-                return;
-            }
-            if (typeof json.candidates[0].content === 'object' && Array.isArray(json.candidates[i].content.parts)) {
-                for (let j = 0; j < json.candidates[i].content.parts.length; j++) {
-                    if (typeof json.candidates[i].content.parts[j].text === 'string') {
-                        for (let k = 0; k < json.candidates[i].content.parts[j].text.length; k++) {
-                            const moreThanOnePart = json.candidates[i].content.parts.length > 1;
-                            const isNotLastPart = j !== json.candidates[i].content.parts.length - 1;
-                            const isLastSymbol = k === json.candidates[i].content.parts[j].text.length - 1;
-                            const addNewline = moreThanOnePart && isNotLastPart && isLastSymbol;
-                            const str = json.candidates[i].content.parts[j].text[k] + (addNewline ? '\n\n' : '');
-                            const candidateClone = structuredClone(json.candidates[0]);
-                            candidateClone.content.parts[j].text = str;
-                            candidateClone.content.parts = [candidateClone.content.parts[j]];
-                            const candidates = [candidateClone];
-                            const reasoning = json.candidates[i].content.parts[j].thought ?? false;
-                            yield {
-                                data: { ...json, candidates },
-                                chunk: str,
-                                reasoning,
-                            };
-                        }
-                    }
-                }
+        // Gemini can send the finish reason, a signature or a block reason without
+        // any text. Forward these events and mixed tool/media events intact.
+        const candidate = json.candidates[0];
+        const parts = candidate?.content?.parts;
+        if (json.candidates.length !== 1 || candidate?.index > 0 || !Array.isArray(parts) || !parts.length
+            || parts.some(part => typeof part?.text !== 'string' || !part.text || part.functionCall || part.inlineData)) {
+            yield { data: json, chunk: '' };
+            return;
+        }
+
+        const seen = new Set();
+        for (const part of parts) {
+            const reasoning = Boolean(part.thought);
+            let prefix = seen.has(reasoning) ? '\n\n' : '';
+            seen.add(reasoning);
+            let offset = 0;
+            for (const symbol of part.text) {
+                offset += symbol.length;
+                const chunk = prefix + symbol;
+                prefix = '';
+                // Emit the signature once per part and the finish reason once per event.
+                const partEnd = offset === part.text.length;
+                const delta = partEnd ? { ...part, text: chunk } : { text: chunk, thought: part.thought };
+                const content = { ...candidate.content, parts: [delta] };
+                const data = partEnd && part === parts.at(-1)
+                    ? { ...json, candidates: [{ ...candidate, content }] }
+                    : { candidates: [{ content }] };
+                yield { data, chunk, reasoning };
             }
         }
         return;
@@ -348,14 +350,15 @@ export class SmoothEventSourceStream extends EventSourceStream {
                 try {
                     const hasFocus = document.hasFocus();
 
-                    if (data === '[DONE]') {
+                    if (event.type === 'error' || data.trim() === '[DONE]') {
                         lastStr = '';
                         return controller.enqueue(event);
                     }
 
                     const json = JSON.parse(data);
 
-                    if (!json) {
+                    // Keep terminal OpenAI events intact, even when they also carry text.
+                    if (!json || json.choices?.[0]?.finish_reason) {
                         lastStr = '';
                         return controller.enqueue(event);
                     }

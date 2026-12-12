@@ -450,6 +450,8 @@ export class ConnectionManagerRequestService {
                         secret_id: profile['secret-id'],
                         custom_url: profile['api-url'],
                         vertexai_region: profile['api-url'],
+                        vertexai_auth_mode: profile.vertexai_auth_mode,
+                        vertexai_express_project_id: profile.vertexai_express_project_id,
                         zai_endpoint: profile['api-url'],
                         siliconflow_endpoint: profile['api-url'],
                         minimax_endpoint: profile['api-url'],

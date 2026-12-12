@@ -14,7 +14,9 @@ import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommandScope } from '../../slash-commands/SlashCommandScope.js';
 import { collapseSpaces, getUniqueName, isFalseBoolean, isTrueBoolean, uuidv4, waitUntilCondition } from '../../utils.js';
 import { t } from '../../i18n.js';
-import { getSecretLabelById } from '../../secrets.js';
+import { getSecretLabelById, getVertexAuthModeForSecret, rotateSecret, SECRET_KEYS, secret_state } from '../../secrets.js';
+import { oai_settings, proxies } from '../../openai.js';
+import { getPresetManager } from '../../preset-manager.js';
 import { performFuzzySearch } from '/scripts/power-user.js';
 import { StreamingDisplay } from '/scripts/streaming-display.js';
 import { ConnectionManagerRequestService } from '../shared.js';
@@ -33,6 +35,7 @@ const DEFAULT_SETTINGS = {
 const ALLOW_EMPTY = [
     'stop-strings',
     'start-reply-with',
+    'vertexai_express_project_id',
 ];
 
 const CC_COMMANDS = [
@@ -72,6 +75,8 @@ const TC_COMMANDS = [
 const FANCY_NAMES = {
     'api': 'API',
     'api-url': 'Server URL',
+    'vertexai_auth_mode': 'Vertex AI authentication mode',
+    'vertexai_express_project_id': 'Vertex AI project ID',
     'preset': 'Settings Preset',
     'model': 'Model',
     'proxy': 'Proxy Preset',
@@ -176,6 +181,8 @@ const profilesProvider = () => [
  * @property {string} [sysprompt] System Prompt Name
  * @property {string} [sysprompt-state] Use System Prompt
  * @property {string} [api-url] Server URL
+ * @property {string} [vertexai_auth_mode] Vertex authentication mode
+ * @property {string} [vertexai_express_project_id] Vertex Express project ID or number
  * @property {string} [secret-id] Secret ID
  * @property {string} [regex-preset] Regex Preset ID
  * @property {string[]} [exclude] Commands to exclude
@@ -207,18 +214,43 @@ function findProfileByName(value) {
 }
 
 /**
+ * Apply the model before its region and the authentication mode before its secret.
+ * @param {string} mode Connection profile mode
+ * @param {string} api Profile API
+ * @returns {string[]} Profile fields in application order
+ */
+function getProfileCommands(mode, api) {
+    if (mode !== 'cc') return TC_COMMANDS;
+    if (api !== 'vertexai') return CC_COMMANDS;
+    return CC_COMMANDS.flatMap(command => {
+        if (command === 'api-url') return [];
+        if (command === 'model') return ['vertexai_auth_mode', 'vertexai_express_project_id', 'model', 'api-url'];
+        return [command];
+    });
+}
+
+/**
  * Reads the connection profile from the commands.
  * @param {string} mode Mode of the connection profile
  * @param {ConnectionProfile} profile Connection profile
  * @param {boolean} [cleanUp] Whether to clean up the profile
  */
 async function readProfileFromCommands(mode, profile, cleanUp = false) {
-    const commands = mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
+    const commands = getProfileCommands(mode, oai_settings.chat_completion_source);
     const opposingCommands = mode === 'cc' ? TC_COMMANDS : CC_COMMANDS;
     const excludeList = Array.isArray(profile.exclude) ? profile.exclude : [];
     for (const command of commands) {
         try {
             if (excludeList.includes(command)) {
+                continue;
+            }
+
+            if (command === 'vertexai_auth_mode' || command === 'vertexai_express_project_id') {
+                if (command === 'vertexai_express_project_id' && oai_settings.vertexai_auth_mode !== 'express') {
+                    delete profile[command];
+                } else {
+                    profile[command] = oai_settings[command];
+                }
                 continue;
             }
 
@@ -235,6 +267,10 @@ async function readProfileFromCommands(mode, profile, cleanUp = false) {
     }
 
     if (cleanUp) {
+        if (!commands.includes('vertexai_auth_mode')) {
+            delete profile.vertexai_auth_mode;
+            delete profile.vertexai_express_project_id;
+        }
         for (const command of commands) {
             if (command.endsWith('-state') && profile[command] === 'false') {
                 delete profile[command.replace('-state', '')];
@@ -385,28 +421,73 @@ function makeFancyProfile(profile) {
 }
 
 /**
+ * Resolve the credential before changing the project. An unavailable saved ID
+ * must never silently select the previous account or a similarly named key.
+ * @param {ConnectionProfile} profile
+ * @returns {Promise<boolean>}
+ */
+async function activateVertexCredential(profile) {
+    const id = profile['secret-id'];
+    if (!id || profile.exclude?.includes('secret-id')) return true;
+    const preset = profile.preset && oai_settings.bind_preset_to_connection
+        ? getPresetManager('openai')?.getCompletionPresetByName(profile.preset) : undefined;
+    const proxy = proxies.find(p => p.name === profile.proxy);
+    if (proxy?.url ?? preset?.reverse_proxy ?? oai_settings.reverse_proxy) return true;
+
+    const mode = getVertexAuthModeForSecret(id);
+    const expected = profile.exclude?.includes('vertexai_auth_mode')
+        ? preset?.vertexai_auth_mode ?? oai_settings.vertexai_auth_mode : profile.vertexai_auth_mode ?? mode;
+    if (!mode || mode !== expected) return false;
+    const key = mode === 'full' ? SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT : SECRET_KEYS.VERTEXAI;
+    if (!await rotateSecret(key, id)) return false;
+    return secret_state[key]?.some(s => s.id === id && s.active) ?? false;
+}
+
+/**
  * Applies the connection profile.
  * @param {ConnectionProfile} profile Connection profile
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether the profile was applied
  */
 async function applyConnectionProfile(profile) {
     if (!profile) {
-        return;
+        return false;
     }
 
     // Abort any ongoing profile application
     ConnectionManagerSpinner.abort();
 
     const mode = profile.mode;
-    const commands = mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
+    const api = profile.api ?? oai_settings.chat_completion_source;
+    const commands = getProfileCommands(mode, api);
+    const isVertex = mode === 'cc' && api === 'vertexai';
     const spinner = new ConnectionManagerSpinner();
     spinner.start();
+
+    if (isVertex && !await activateVertexCredential(profile)) {
+        spinner.stop();
+        toastr.error(t`Profile not applied. Check the saved Vertex AI credential and authentication mode.`);
+        return false;
+    }
 
     for (const command of commands) {
         if (spinner.isAborted()) {
             throw new Error('Profile application aborted');
         }
 
+        if (isVertex && command === 'secret-id') continue;
+        if (command === 'vertexai_auth_mode') {
+            if (!profile.exclude?.includes(command)) {
+                const authMode = profile.vertexai_auth_mode ?? getVertexAuthModeForSecret(profile['secret-id']);
+                if (authMode) $('#vertexai_auth_mode').val(authMode).trigger('change');
+            }
+            continue;
+        }
+        if (command === 'vertexai_express_project_id') {
+            if (!profile.exclude?.includes(command) && profile[command] !== undefined) {
+                $('#vertexai_express_project_id').val(profile[command]).trigger('change');
+            }
+            continue;
+        }
         const argument = profile[command];
         const allowEmpty = ALLOW_EMPTY.includes(command);
         if (!argument && !(allowEmpty && argument === '')) {
@@ -421,6 +502,7 @@ async function applyConnectionProfile(profile) {
     }
 
     spinner.stop();
+    return true;
 }
 
 /**
@@ -577,6 +659,8 @@ async function generateStreamCallback(args, value) {
             return '';
         }
 
+        const isVertex = profiles.find(profile => profile.id === effectiveProfileId)?.api === 'vertexai';
+
         // Create streaming display
         const display = new StreamingDisplay();
         display.show({
@@ -638,8 +722,12 @@ async function generateStreamCallback(args, value) {
                 return buildResultText();
             }
 
-            console.warn('[Slash Commands] Streaming failed, falling back to non-streaming:', error);
             display.hide({ instant: true });
+            // Vertex supports streaming. Replaying a rejected or interrupted request would
+            // reset the server's retry budget and could regenerate a partially delivered reply.
+            if (isVertex) throw error;
+
+            console.warn('[Slash Commands] Streaming failed, falling back to non-streaming:', error);
 
             // Retry with non-streaming
             const response = await ConnectionManagerRequestService.sendRequest(
@@ -729,27 +817,19 @@ export async function init() {
         }
 
         const profileId = selectedProfile.value;
+        const profile = extension_settings.connectionManager.profiles.find(p => p.id === profileId);
+        if (profileId && !await applyConnectionProfile(profile)) {
+            profiles.value = extension_settings.connectionManager.selectedProfile || '';
+            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
+            return;
+        }
         extension_settings.connectionManager.selectedProfile = profileId;
         saveSettingsDebounced();
         await renderDetailsContent(detailsContent);
 
         toggleProfileSpecificButtons();
 
-        // None option selected
-        if (!profileId) {
-            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
-            return;
-        }
-
-        const profile = extension_settings.connectionManager.profiles.find(p => p.id === profileId);
-
-        if (!profile) {
-            console.log(`Profile not found: ${profileId}`);
-            return;
-        }
-
-        await applyConnectionProfile(profile);
-        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
+        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile?.name ?? NONE);
     });
 
     const reloadButton = document.getElementById('reload_connection_profile');
@@ -760,7 +840,10 @@ export async function init() {
             console.log('No profile selected');
             return;
         }
-        await applyConnectionProfile(profile);
+        if (!await applyConnectionProfile(profile)) {
+            await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
+            return;
+        }
         await renderDetailsContent(detailsContent);
         await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
         toastr.success('Connection profile reloaded', '', { timeOut: 1500 });
@@ -820,7 +903,7 @@ export async function init() {
 
         let saveChanges = false;
         const sortByViewOrder = (a, b) => Object.keys(FANCY_NAMES).indexOf(a) - Object.keys(FANCY_NAMES).indexOf(b);
-        const commands = profile.mode === 'cc' ? CC_COMMANDS : TC_COMMANDS;
+        const commands = getProfileCommands(profile.mode, profile.api);
         const settings = commands.slice().sort(sortByViewOrder).reduce((acc, command) => {
             const fancyName = FANCY_NAMES[command];
             acc[fancyName] = !profile.exclude.includes(command);
@@ -947,7 +1030,7 @@ export async function init() {
             profiles.dispatchEvent(new Event('change'));
 
             if (shouldAwait) {
-                await awaitPromise;
+                if (await awaitPromise !== profile.name) return '';
 
                 // We should also await the connection to be established
                 const parsedTimeout = parseInt(args?.timeout?.toString());

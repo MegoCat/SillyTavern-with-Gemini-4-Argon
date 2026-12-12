@@ -534,10 +534,10 @@ export class ToolManager {
         if (Array.isArray(parsed?.candidates)) {
             for (let choiceIndex = 0; choiceIndex < parsed.candidates.length; choiceIndex++) {
                 const candidate = parsed.candidates[choiceIndex];
-                if (Array.isArray(candidate?.content?.parts)) {
-                    for (let partIndex = 0; partIndex < candidate.content.parts.length; partIndex++) {
-                        const part = candidate.content.parts[partIndex];
-                        if (part.functionCall) {
+                const parts = (candidate?.content ?? candidate?.output)?.parts;
+                if (Array.isArray(parts)) {
+                    for (const part of parts) {
+                        if (part?.functionCall && !part.thought) {
                             if (!Array.isArray(toolCalls[choiceIndex])) {
                                 toolCalls[choiceIndex] = [];
                             }
@@ -550,6 +550,8 @@ export class ToolManager {
                                 targetToolCall.thoughtSignature = part.thoughtSignature;
                             }
                             ToolManager.#applyToolCallDelta(targetToolCall, part.functionCall);
+                            // Gemini may omit args on a parameterless call, even in a parallel batch.
+                            targetToolCall.args ??= {};
                         }
                     }
                 }
@@ -709,7 +711,7 @@ export class ToolManager {
         const isClaudeToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isClaudeToolCall) : c?.input && c?.name && c?.id;
         const isGoogleToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isGoogleToolCall) : c?.name && c?.args;
         const convertClaudeToolCall = c => ({ id: c.id, function: { name: c.name, arguments: c.input } });
-        const convertGoogleToolCall = (c, signature = null) => ({ id: getRandomId(), function: { name: c.name, arguments: c.args }, signature });
+        const convertGoogleToolCall = (c, signature = null) => ({ id: getRandomId(), function: { name: c.name, arguments: c.args ?? {} }, signature });
 
         // Parsed tool calls from streaming data
         if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) {

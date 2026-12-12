@@ -107,6 +107,7 @@ import {
     openai_messages_count,
     chat_completion_sources,
     getChatCompletionModel,
+    getChatCompletionResponseTokens,
     proxies,
     loadProxyPresets,
     selected_proxy,
@@ -278,6 +279,7 @@ import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMess
 import { event_types, eventSource } from './scripts/events.js';
 import { initAccessibility } from './scripts/a11y.js';
 import { initBackgroundPictureInPicture } from './scripts/background-picture-in-picture.js';
+import { beginGenerationStatus } from './scripts/generation-status.js';
 import { applyStreamFadeIn } from './scripts/util/stream-fadein.js';
 import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
@@ -645,7 +647,28 @@ export let active_group = '';
 
 export const entitiesFilter = new FilterHelper(printCharactersDebounced);
 
-export function getRequestHeaders({ omitContentType = false, isGeneration = false } = {}) {
+let termuxTabId;
+let termuxVisibilityRevision = 0;
+
+function termuxVisibilityHeaders() {
+    termuxTabId ??= uuidv4();
+    return {
+        'X-ST-Termux-Tab': termuxTabId,
+        'X-ST-Termux-Revision': String(++termuxVisibilityRevision),
+        'X-ST-Termux-Hidden': document.hidden ? '1' : '0',
+    };
+}
+
+// Keep generation on the server independent of foreground timers and page suspension.
+document.addEventListener('visibilitychange', () => {
+    if (!termuxTabId || !is_send_press || !power_user.termux_notifications || !power_user.termux_background_only) return;
+    fetch('/api/termux/visibility', {
+        method: 'POST', keepalive: true,
+        headers: { ...getRequestHeaders(), ...termuxVisibilityHeaders() },
+    }).catch(error => console.warn('Unable to update Termux visibility', error));
+});
+
+export function getRequestHeaders({ omitContentType = false, isGeneration = false, notificationId = undefined } = {}) {
     const headers = {
         'Content-Type': 'application/json',
         'X-CSRF-Token': token,
@@ -657,6 +680,8 @@ export function getRequestHeaders({ omitContentType = false, isGeneration = fals
 
     if (isGeneration && power_user.termux_notifications) {
         headers['X-ST-Termux-Notify'] = '1';
+        if (notificationId) headers['X-ST-Termux-Id'] = notificationId;
+        if (power_user.termux_background_only) Object.assign(headers, termuxVisibilityHeaders());
     }
 
     return headers;
@@ -2047,6 +2072,22 @@ export function updateMessageBlock(messageId, message, { rerenderMessage = true 
 
     addCopyToCodeBlocks(messageElement);
     appendMediaToMessage(message, messageElement);
+    renderInterruptionNotice(messageElement, message);
+}
+
+// Keep the warning outside the message text so it never becomes part of the next prompt.
+function renderInterruptionNotice(messageElement, message) {
+    const content = messageElement.find('.mes_text').first();
+    content.next('.generation_interrupted').remove();
+    if (!message?.extra?.generation_interrupted) return;
+    const notice = $('<div class="generation_interrupted" role="status">').text(t`Interrupted reply. The text may be incomplete.`);
+    $('<button type="button" class="menu_button">')
+        .text(t`Continue`)
+        .on('click', () => {
+            if (!isGenerating() && chat.at(-1) === message) $('#option_continue').trigger('click');
+        })
+        .appendTo(notice);
+    content.after(notice);
 }
 
 /**
@@ -2700,6 +2741,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
 
     appendMediaToMessage(mes, messageElement, adjustMediaScroll);
     messageElement.find('.mes_text').html(messageHTML);
+    renderInterruptionNotice(messageElement, mes);
     addCopyToCodeBlocks(messageElement);
 
     // Set the swipes counter for all non-user messages.
@@ -3636,8 +3678,12 @@ class StreamingProcessor {
             this.sendTextarea.value = '';
             this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
+            if (this.type === 'continue' || this.type === 'append') {
+                this.previousMessage = structuredClone(chat.at(-1));
+            }
             await saveReply({ type: this.type, getMessage: text, fromStreaming: true });
             messageId = chat.length - 1;
+            this.pendingMessage = chat[messageId];
             await this.#checkDomElements(messageId, continueOnReasoning);
             this.markUIGenStarted();
         }
@@ -3646,7 +3692,7 @@ class StreamingProcessor {
         return messageId;
     }
 
-    async onProgressStreaming(messageId, text, isFinal) {
+    async onProgressStreaming(messageId, text, isFinal, interrupted = false) {
         const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
 
@@ -3666,7 +3712,7 @@ class StreamingProcessor {
             getMessage: text,
             isImpersonate: isImpersonate,
             isContinue: isContinue,
-            displayIncompleteSentences: !isFinal,
+            displayIncompleteSentences: !isFinal || interrupted,
             stoppingStrings: this.stoppingStrings,
         });
 
@@ -3762,6 +3808,10 @@ class StreamingProcessor {
         await this.onProgressStreaming(messageId, text, true);
         const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`);
         const message = chat[messageId];
+        if (message?.extra?.generation_interrupted) {
+            delete message.extra.generation_interrupted;
+            renderInterruptionNotice(messageElement, message);
+        }
         addCopyToCodeBlocks(messageElement);
 
         await this.reasoningHandler.finish(messageId);
@@ -3783,18 +3833,17 @@ class StreamingProcessor {
             message.swipe_info.push(...swipeInfoArray);
         }
 
+        // Only the active swipe owns the signature that arrived with this reply.
+        if (this.reasoningSignature) {
+            message.extra ??= {};
+            message.extra.reasoning_signature = this.reasoningSignature;
+        }
         syncMesToSwipe(messageId);
         saveLogprobsForActiveMessage(this.messageLogprobs.filter(Boolean), this.continueMessage);
 
         if (Array.isArray(this.images) && this.images.length > 0) {
             await processImageAttachment(message, { imageUrls: this.images });
             appendMediaToMessage(message, $(this.messageDom));
-        }
-
-        // Store reasoning signature for models that support multi-turn context
-        if (this.reasoningSignature) {
-            message.extra = message.extra || {};
-            message.extra.reasoning_signature = this.reasoningSignature;
         }
 
         if (unlockUI) {
@@ -3820,19 +3869,46 @@ class StreamingProcessor {
         }
         await saveChatConditional();
 
-        playMessageSound();
+        if (!isAborted) playMessageSound();
     }
 
-    onErrorStreaming() {
+    async onErrorStreaming(error) {
         this.abortController.abort();
         this.isStopped = true;
-
-        this.markUIGenStopped();
-
-        const noEmitTypes = ['swipe', 'impersonate', 'continue'];
-        if (!noEmitTypes.includes(this.type)) {
-            eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+        this.toolCalls = [];
+        this.interrupted = Boolean(this.result || error?.isGenerationInterrupted);
+        try {
+            if (this.type === 'impersonate') {
+                await this.onProgressStreaming(this.messageId, this.result, true, true);
+            } else if (this.pendingMessage && chat[this.messageId] === this.pendingMessage) {
+                if (!this.result.trim() && this.messageId === chat.length - 1) {
+                    // A failed retry must not replace an existing reply with an empty bubble.
+                    if (this.previousMessage) {
+                        chat[this.messageId] = this.previousMessage;
+                        addOneMessage(this.previousMessage, { type: 'swipe' });
+                    } else if (this.type === 'swipe' && this.pendingMessage.swipe_id > 0) {
+                        const previous = this.pendingMessage.swipe_id - 1;
+                        this.pendingMessage.swipes.length = previous + 1;
+                        this.pendingMessage.swipe_info.length = previous + 1;
+                        syncSwipeToMes(this.messageId, previous);
+                        addOneMessage(this.pendingMessage, { type: 'swipe' });
+                    } else {
+                        await deleteLastMessage();
+                        chatElement.children('.mes').last().addClass('last_mes');
+                    }
+                } else {
+                    // Flush buffered tokens without trimming the unfinished sentence.
+                    await this.onProgressStreaming(this.messageId, this.continueMessage + this.result, true, true);
+                    this.pendingMessage.extra.generation_interrupted = true;
+                    delete this.pendingMessage.extra.reasoning_signature;
+                    syncMesToSwipe(this.messageId);
+                    renderInterruptionNotice($(this.messageDom), this.pendingMessage);
+                    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+                }
+                await saveChatConditional();
+            }
+        } finally {
+            this.markUIGenStopped();
         }
     }
 
@@ -3907,7 +3983,7 @@ class StreamingProcessor {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 console.error(err);
-                this.onErrorStreaming();
+                await this.onErrorStreaming(err);
             }
             return this.result;
         }
@@ -4282,6 +4358,8 @@ function removeLastMessage() {
  * @property {string} [quietImage] Image URL to use for the quiet prompt (defaults to empty string)
  * @property {string} [quietName] Name to use for the quiet prompt (defaults to "System:")
  * @property {number} [depth] Recursion depth for the generation. Used to prevent infinite loops in tool calls.
+ * @property {string} [notificationId] Opaque identifier retained across tool rounds.
+ * @property {{message: ChatMessage, index: number, chatId: string}} [replacedReply] Original reply while retrying through tool rounds.
  * @property {JsonSchema} [jsonSchema] JSON schema to use for the structured generation. Usually requires a special instruction.
  */
 
@@ -4293,7 +4371,7 @@ function removeLastMessage() {
  * @param {boolean} dryRun Whether to actually generate a message or just assemble the prompt
  * @returns {Promise<any>} Returns a promise that resolves when the text is done generating.
  */
-export async function Generate(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0 } = {}, dryRun = false) {
+export async function Generate(type, { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, jsonSchema = null, depth = 0, notificationId, replacedReply } = {}, dryRun = false) {
     console.log('Generate entered');
     setGenerationProgress(0);
     generation_started = new Date();
@@ -4313,7 +4391,9 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     const isInstruct = power_user.instruct.enabled && main_api !== 'openai';
     const isImpersonate = type == 'impersonate';
 
-    if (!(dryRun || depth || type == 'regenerate' || type == 'swipe' || type == 'quiet')) {
+    // Continuing a partial assistant reply must never run commands or send a draft.
+    const resumeInterrupted = !dryRun && type === 'continue' && chat.at(-1)?.extra?.generation_interrupted;
+    if (!(dryRun || depth || resumeInterrupted || type == 'regenerate' || type == 'swipe' || type == 'quiet')) {
         const interruptedByCommand = await processCommands(String($('#send_textarea').val()));
 
         if (interruptedByCommand) {
@@ -4402,7 +4482,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     const lastMessage = chat[chat.length - 1];
 
     let textareaText;
-    if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !isImpersonate && !dryRun && !depth) {
+    if (resumeInterrupted) {
+        is_send_press = true;
+        textareaText = '';
+    } else if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !isImpersonate && !dryRun && !depth) {
         is_send_press = true;
         textareaText = String($('#send_textarea').val());
         $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
@@ -4411,6 +4494,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (chat.length && lastMessage.is_user) {
             //do nothing? why does this check exist?
         } else if (type !== 'quiet' && type !== 'swipe' && !isImpersonate && !dryRun && !depth && chat.length) {
+            if (type === 'regenerate') replacedReply = { message: lastMessage, index: chat.length - 1, chatId: getCurrentChatId() };
             deleteItemizedPromptForMessage(chat.length - 1);
             chat.length = chat.length - 1;
             await removeLastMessage();
@@ -4498,7 +4582,8 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
     // Collect messages with usable content
     const canUseTools = ToolManager.isToolCallingSupported();
-    const canPerformToolCalls = !dryRun && ToolManager.canPerformToolCalls(type) && depth < ToolManager.RECURSE_LIMIT;
+    const allowToolCalls = !dryRun && ToolManager.canPerformToolCalls(type);
+    const canPerformToolCalls = allowToolCalls && depth < ToolManager.RECURSE_LIMIT;
     let coreChat = chat.filter(x => !x.is_system || (canUseTools && Array.isArray(x.extra?.tool_invocations)));
     if (type === 'swipe') {
         coreChat.pop();
@@ -4563,7 +4648,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
     }
 
     // Determine token limit
-    let this_max_context = getMaxPromptTokens();
+    let this_max_context = getMaxPromptTokens(null, type);
 
     if (!dryRun) {
         console.debug('Running extension interceptors');
@@ -5391,15 +5476,25 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         if (isStreamingEnabled() && type !== 'quiet') {
             continue_mag = promptReasoning.removePrefix(continue_mag);
             streamingProcessor = new StreamingProcessor(type, force_name2, generation_started, continue_mag, promptReasoning);
+            streamingProcessor.previousMessage = replacedReply?.message;
             if (isContinue) {
                 // Save reply does add cycle text to the prompt, so it's not needed here
                 streamingProcessor.firstMessageText = '';
             }
 
-            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
+            streamingProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema, notificationId });
 
             hideSwipeButtons();
             let getMessage = await streamingProcessor.generate();
+            if (streamingProcessor?.abortController.signal.aborted && !streamingProcessor.isStopped && !getMessage.trim()) {
+                // Stopping before any visible text should restore the previous reply too.
+                await streamingProcessor.onErrorStreaming();
+            }
+            if (streamingProcessor?.isStopped) {
+                finishStatus?.(streamingProcessor.interrupted ? 'incomplete' : 'failed');
+                streamingProcessor = null;
+                return;
+            }
             let messageChunk = cleanUpMessage({
                 getMessage: getMessage,
                 isImpersonate: isImpersonate,
@@ -5413,9 +5508,11 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
 
             const isStreamFinished = streamingProcessor && !streamingProcessor.isStopped && streamingProcessor.isFinished;
             const isStreamWithToolCalls = streamingProcessor && Array.isArray(streamingProcessor.toolCalls) && streamingProcessor.toolCalls.length;
-            if (canPerformToolCalls && isStreamFinished && isStreamWithToolCalls) {
+            const hasToolCalls = allowToolCalls && isStreamFinished && isStreamWithToolCalls && ToolManager.hasToolCalls(streamingProcessor.toolCalls);
+            toolPending = Boolean(hasToolCalls);
+            if (hasToolCalls && !canPerformToolCalls) reportToolFailure();
+            if (canPerformToolCalls && isStreamFinished && isStreamWithToolCalls && !streamingProcessor.abortController.signal.aborted) {
                 const lastMessage = chat[chat.length - 1];
-                const hasToolCalls = ToolManager.hasToolCalls(streamingProcessor.toolCalls);
                 const shouldDeleteMessage = type !== 'swipe' && ['', '...'].includes(lastMessage?.mes) && !lastMessage?.extra?.reasoning && ['', '...'].includes(streamingProcessor?.result);
                 hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
                 if (hasToolCalls && !shouldDeleteMessage) {
@@ -5424,39 +5521,77 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
                 const invocationResult = await ToolManager.invokeFunctionTools(streamingProcessor.toolCalls, {
                     reasoningText: streamingProcessor.reasoningHandler.reasoning,
                 });
-                const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
                 if (hasToolCalls) {
-                    if (shouldStopGeneration) {
-                        if (Array.isArray(invocationResult.errors) && invocationResult.errors.length) {
-                            ToolManager.showToolCallError(invocationResult.errors);
-                        }
-                        unblockGeneration(type);
-                        streamingProcessor = null;
-                        return;
-                    }
-
                     streamingProcessor = null;
-                    depth = depth + 1;
-                    await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
-                    return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
+                    return finishToolRound(invocationResult, shouldDeleteMessage);
                 }
             }
 
             if (isStreamFinished) {
+                const streamAborted = streamingProcessor.abortController.signal.aborted;
                 await streamingProcessor.onFinishStreaming(streamingProcessor.messageId, getMessage);
                 streamingProcessor = null;
-                triggerAutoContinue(messageChunk, isImpersonate);
+                if (!streamAborted && !generationSignal.aborted) triggerAutoContinue(messageChunk, isImpersonate);
                 return Object.defineProperties(new String(getMessage), {
                     'messageChunk': { value: messageChunk },
                     'fromStream': { value: true },
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, { jsonSchema });
+            return await sendGenerationRequest(type, generate_data, { jsonSchema, notificationId });
         }
     }
 
-    return finishGenerating().then(onSuccess, onError);
+    if (!dryRun && type !== 'quiet' && power_user.termux_notifications) notificationId ??= uuidv4();
+    let toolPending = false;
+    function reportToolFailure() {
+        if (!toolPending || generationSignal.aborted || signal?.aborted) return;
+        toolPending = false;
+        finishStatus?.('failed');
+        if (!notificationId || !power_user.termux_notifications) return;
+        fetch('/api/termux/tool-failed', {
+            method: 'POST', keepalive: true,
+            headers: getRequestHeaders({ isGeneration: true, notificationId }),
+        }).catch(error => console.warn('Unable to report Termux tool failure', error));
+    }
+
+    async function finishToolRound({ invocations, errors, stealthCalls }, shouldDeleteMessage) {
+        if (generationSignal.aborted || signal?.aborted) return unblockGeneration(type);
+        if ((!invocations.length && shouldDeleteMessage) || stealthCalls.length) {
+            // A successful stealth tool deliberately ends the turn without a chat reply.
+            if (errors.length || !stealthCalls.length) reportToolFailure();
+            if (errors.length) ToolManager.showToolCallError(errors);
+            return unblockGeneration(type);
+        }
+        await ToolManager.saveFunctionToolInvocations(invocations);
+        if (generationSignal.aborted || signal?.aborted) return unblockGeneration(type);
+        // The next round may fail locally before the server learns about it.
+        // Share cancellation with the parent so a manual stop remains silent.
+        const reply = await Generate('normal', {
+            automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid,
+            signal: signal ?? generationSignal, quietImage, quietName, depth: depth + 1, notificationId,
+            replacedReply: shouldDeleteMessage && replacedReply ? { ...replacedReply, index: chat.length } : undefined,
+        }, dryRun);
+        toolPending = false;
+        return reply;
+    }
+
+    const finishStatus = type === 'quiet' ? null : beginGenerationStatus(getGeneratingModel(), stopGeneration, depth > 0);
+    const generationSignal = abortController.signal;
+    const cancelStatus = () => finishStatus?.('cancelled');
+    generationSignal.addEventListener('abort', cancelStatus, { once: true });
+    try {
+        const reply = await finishGenerating().then(onSuccess);
+        finishStatus?.('completed');
+        return reply;
+    } catch (error) {
+        const cancelled = generationSignal.aborted || error?.name === 'AbortError';
+        if (!cancelled) reportToolFailure();
+        finishStatus?.(cancelled ? 'cancelled' : 'failed');
+        return onError(error);
+    } finally {
+        generationSignal.removeEventListener('abort', cancelStatus);
+    }
 
     /**
      * Handles the successful response from the generation API.
@@ -5544,25 +5679,14 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             parseAndSaveLogprobs(data, continue_mag);
         }
 
+        const hasToolCalls = allowToolCalls && ToolManager.hasToolCalls(data);
+        toolPending = Boolean(hasToolCalls);
+        if (hasToolCalls && !canPerformToolCalls) reportToolFailure();
         if (canPerformToolCalls) {
-            const hasToolCalls = ToolManager.hasToolCalls(data);
             const shouldDeleteMessage = type !== 'swipe' && ['', '...'].includes(getMessage) && !reasoning;
             hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
             const invocationResult = await ToolManager.invokeFunctionTools(data, { reasoningText: reasoning });
-            const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
-            if (hasToolCalls) {
-                if (shouldStopGeneration) {
-                    if (Array.isArray(invocationResult.errors) && invocationResult.errors.length) {
-                        ToolManager.showToolCallError(invocationResult.errors);
-                    }
-                    unblockGeneration(type);
-                    return;
-                }
-
-                depth = depth + 1;
-                await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
-                return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
-            }
+            if (hasToolCalls) return finishToolRound(invocationResult, shouldDeleteMessage);
         }
 
         if (type !== 'quiet') {
@@ -5580,7 +5704,7 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
         unblockGeneration(type);
         streamingProcessor = null;
 
-        if (type !== 'quiet') {
+        if (type !== 'quiet' && !isAborted) {
             triggerAutoContinue(messageChunk, isImpersonate);
         }
 
@@ -5593,7 +5717,12 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
      * @param {Error|object} exception Error or response JSON
      * @throws {Error|object} Re-throws the exception
      */
-    function onError(exception) {
+    async function onError(exception) {
+        if (replacedReply && replacedReply.index === chat.length && replacedReply.chatId === getCurrentChatId()) {
+            chat.push(replacedReply.message);
+            addOneMessage(replacedReply.message);
+            if (depth) await saveChatConditional();
+        }
         // if the response JSON was thrown (novel|textgenerationwebui|kobold), show the error message
         if (typeof exception?.error?.message === 'string') {
             toastr.error(exception.error.message, t`Text generation error`, { timeOut: 10000, extendedTimeOut: 20000 });
@@ -5967,14 +6096,15 @@ export function getMaxContextTokens() {
 
 /**
  * Gets the maximum response token limit (the max generation/reply length).
+ * @param {string} [type] Generation type
  * @returns {number} The maximum response token limit for the current API.
  */
-export function getMaxResponseTokens() {
+export function getMaxResponseTokens(type = 'normal') {
     if (main_api == 'kobold' || main_api == 'koboldhorde' || main_api == 'textgenerationwebui' || main_api == 'novel') {
         return amount_gen;
     }
     if (main_api == 'openai') {
-        return oai_settings.openai_max_tokens;
+        return getChatCompletionResponseTokens(oai_settings, type);
     }
     return 0;
 }
@@ -5982,14 +6112,18 @@ export function getMaxResponseTokens() {
 /**
  * Gets the maximum usable prompt size for the current API.
  * @param {number|null} overrideResponseLength Optional override for the response length.
+ * @param {string} [type] Generation type
  * @returns {number} Maximum usable prompt size.
  */
-export function getMaxPromptTokens(overrideResponseLength = null) {
+export function getMaxPromptTokens(overrideResponseLength = null, type = 'normal') {
     if (typeof overrideResponseLength !== 'number' || overrideResponseLength <= 0 || isNaN(overrideResponseLength)) {
         overrideResponseLength = null;
     }
 
-    return getMaxContextTokens() - (overrideResponseLength || getMaxResponseTokens());
+    if (main_api === 'openai' && overrideResponseLength) {
+        overrideResponseLength = getChatCompletionResponseTokens(oai_settings, type, undefined, overrideResponseLength);
+    }
+    return getMaxContextTokens() - (overrideResponseLength || getMaxResponseTokens(type));
 }
 
 function parseTokenCounts(counts, thisPromptBits) {
@@ -6109,6 +6243,7 @@ function setInContextMessages(msgInContextCount, type) {
 /**
  * @typedef {object} AdditionalRequestOptions
  * @property {JsonSchema} [jsonSchema]
+ * @property {string} [notificationId]
  */
 
 /**
@@ -6125,12 +6260,12 @@ export async function sendGenerationRequest(type, data, options = {}) {
     }
 
     if (main_api === 'koboldhorde') {
-        return await generateHorde(data.prompt, data, abortController.signal, true, type !== 'quiet');
+        return await generateHorde(data.prompt, data, abortController.signal, true, type !== 'quiet', options.notificationId);
     }
 
     const response = await fetch(getGenerateUrl(main_api), {
         method: 'POST',
-        headers: getRequestHeaders({ isGeneration: type !== 'quiet' }),
+        headers: getRequestHeaders({ isGeneration: type !== 'quiet', notificationId: options.notificationId }),
         cache: 'no-cache',
         body: JSON.stringify(data),
         signal: abortController.signal,
@@ -6676,6 +6811,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     const generationFinished = new Date();
     if (type === 'swipe') {
         oldMessage = lastMessage.mes;
+        delete lastMessage.extra.generation_interrupted;
         lastMessage.swipes.length++;
         if (lastMessage.swipe_id === lastMessage.swipes.length - 1) {
             lastMessage.title = title;
@@ -6724,6 +6860,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
     } else if (type === 'appendFinal') {
         oldMessage = lastMessage.mes;
+        delete lastMessage.extra.generation_interrupted;
         console.debug('Trying to appendFinal.');
         lastMessage.title = title;
         lastMessage.mes = getMessage;

@@ -47,6 +47,7 @@ import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_descrip
 import { SECRET_KEYS, secret_state, writeSecret } from './secrets.js';
 
 import { getEventSourceStream } from './sse-stream.js';
+import { allowsToolCalls, createGenerationResult, isVisibleGeminiPart } from './util/generation-result.js';
 import {
     clamp,
     createThumbnail,
@@ -80,7 +81,17 @@ import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
-import { GEMINI_4_MODELS, getGemini4Model } from './util/gemini.js';
+import { retryLimit, vertexRetrySettings, watchVertexRetry } from './vertex-retry.js';
+import {
+    GEMINI_4_MODELS,
+    GEMINI_4_REGIONS,
+    getGemini4Model,
+    getGemini4OutputLimit,
+    getGemini4ThinkingLevel,
+    getGeminiOutputTokens,
+    getVertexRegion,
+    normalizeVertexRegion,
+} from './util/gemini.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
 import { syncNanoGptProvidersForModel, syncOpenRouterProvidersForModel, updateNanoGptProvidersWarning, updateOpenRouterProvidersWarning } from './textgen-models.js';
 
@@ -386,6 +397,8 @@ export const settingsToUpdate = {
     vertexai_region: ['#vertexai_region', 'vertexai_region', false, true],
     vertexai_express_project_id: ['#vertexai_express_project_id', 'vertexai_express_project_id', false, true],
     vertexai_express_retry_429: ['#vertexai_express_retry_429', 'vertexai_express_retry_429', true, true],
+    vertexai_express_max_retries: ['#vertexai_express_max_retries', 'vertexai_express_max_retries', false, true],
+    vertexai_express_max_wait_seconds: ['#vertexai_express_max_wait_seconds', 'vertexai_express_max_wait_seconds', false, true],
     squash_system_messages: ['#squash_system_messages', 'squash_system_messages', true, false],
     media_inlining: ['#openai_media_inlining', 'media_inlining', true, false],
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
@@ -495,8 +508,11 @@ const default_settings = {
     use_sysprompt: false,
     vertexai_auth_mode: 'express',
     vertexai_region: 'us-central1',
+    vertexai_gemini4_regions: {},
     vertexai_express_project_id: '',
     vertexai_express_retry_429: true,
+    vertexai_express_max_retries: 0,
+    vertexai_express_max_wait_seconds: 0,
     squash_system_messages: false,
     media_inlining: true,
     inline_image_quality: 'auto',
@@ -1567,7 +1583,7 @@ export async function prepareOpenAIMessages({
     if (power_user.console_log_prompts) chatCompletion.enableLogging();
 
     const userSettings = promptManager.serviceSettings;
-    chatCompletion.setTokenBudget(userSettings.openai_max_context, userSettings.openai_max_tokens);
+    chatCompletion.setTokenBudget(userSettings.openai_max_context, getChatCompletionResponseTokens(userSettings, type));
 
     try {
         // Merge markers and ordered user prompts with system prompts
@@ -1636,9 +1652,9 @@ export async function prepareOpenAIMessages({
  * @returns {string} Error message to display and throw
  */
 function getChatCompletionErrorMessage(data, response) {
-    const error = data?.error ?? data?.detail?.error;
+    const error = data?.error ?? data?.detail?.error ?? data?.detail;
     const message = typeof error === 'string' ? error : (error?.message || error?.code || error?.type);
-    return String(message || (!response.ok && response.statusText) || t`Unknown error`);
+    return String(message || (typeof data?.message === 'string' && data.message) || (!response.ok && response.statusText) || t`Unknown error`);
 }
 
 /**
@@ -1647,37 +1663,82 @@ function getChatCompletionErrorMessage(data, response) {
  * @param {string} decoded - response text or decoded stream data
  * @param {object} [options]
  * @param {boolean?} [options.quiet=false] Suppress toast messages
+ * @returns {any} Parsed event, or undefined if the response is not JSON
  */
 export function tryParseStreamingError(response, decoded, { quiet = false } = {}) {
+    let data;
     try {
-        const data = JSON.parse(decoded);
-
-        if (!data) {
-            return;
-        }
-
-        checkQuotaError(data, { quiet });
-        checkModerationError(data, { quiet });
-
-        // these do not throw correctly (equiv to Error("[object Object]"))
-        // if trying to fix "[object Object]" displayed to users, start here
-
-        if (data.error) {
-            !quiet && toastr.error(getChatCompletionErrorMessage(data, response), 'Chat Completion API');
-            throw new Error(data);
-        }
-
-        if (data.message) {
-            !quiet && toastr.error(data.message, 'Chat Completion API');
-            throw new Error(data);
-        }
-
-        if (data.detail) {
-            !quiet && toastr.error(getChatCompletionErrorMessage(data, response), 'Chat Completion API');
-            throw new Error(data);
-        }
+        data = JSON.parse(decoded);
     } catch {
-        // No JSON. Do nothing.
+        return;
+    }
+
+    checkQuotaError(data, { quiet });
+    checkModerationError(data, { quiet });
+
+    // Claude message_start carries a normal message object, not an error.
+    if (data?.error || data?.type === 'error' || data?.detail || (typeof data?.message === 'string' && data.message)) {
+        throwCompletionError(getChatCompletionErrorMessage(data, response), quiet);
+    }
+    return data;
+}
+
+function throwCompletionError(message, quiet = false) {
+    if (!quiet) toastr.error(message, t`Chat Completion API`);
+    throw new Error(message);
+}
+
+/**
+ * Decode generation events for both interactive and programmatic requests.
+ * Native Gemini and OpenAI require end markers. Other backends may use EOF.
+ * @param {Response} response
+ * @param {import('./sse-stream.js').default} eventStream
+ * @param {{ chatCompletionSource?: string, quiet?: boolean, signal?: AbortSignal | null, hasToolCalls?: () => boolean }} [options]
+ */
+export async function* readGenerationStream(response, eventStream, { chatCompletionSource, quiet = false, signal, hasToolCalls } = {}) {
+    const gemini = [chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(chatCompletionSource);
+    const openai = [chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(chatCompletionSource);
+    const result = gemini || openai ? createGenerationResult({ gemini, openai }) : null;
+    const interrupted = (cause = undefined) => Object.assign(new Error(t`The response stream ended unexpectedly.`, { cause }), { isGenerationInterrupted: true });
+    signal?.throwIfAborted();
+    if (!response.body) throw interrupted();
+    const reader = response.body.pipeThrough(eventStream).getReader();
+    try {
+        while (true) {
+            let event;
+            try {
+                event = await reader.read();
+            } catch (error) {
+                if (signal?.aborted || error?.name === 'AbortError') throw error;
+                throw interrupted(error);
+            }
+            signal?.throwIfAborted();
+            if (event.done) break;
+            const raw = event.value.data.trim();
+            if (event.value.type === 'error') {
+                const error = tryParseStreamingError(response, raw, { quiet });
+                throwCompletionError(getChatCompletionErrorMessage({ error }, response), quiet);
+            }
+            if (!raw) continue;
+            const data = raw === '[DONE]' ? raw : tryParseStreamingError(response, raw, { quiet });
+            if (data == null) throw interrupted();
+            result?.add(data);
+            if (result?.outcome() === 'failed') {
+                const reason = data.promptFeedback?.blockReason || data.candidates?.[0]?.finishReason || data.choices?.[0]?.finish_reason;
+                const message = gemini ? t`Gemini returned no usable response.` : t`API returned an error`;
+                throwCompletionError([message, reason].filter(Boolean).join(' '), quiet);
+            }
+            if (data === '[DONE]') break;
+            yield data;
+        }
+        if (result?.outcome() === 'incomplete') throw interrupted();
+        if (result?.outcome() === 'tool' && hasToolCalls && !hasToolCalls() && result.outcome({ allowTools: false }) === 'failed') {
+            throwCompletionError(t`The requested tool call could not be processed.`, quiet);
+        }
+    } finally {
+        // Also stop a producer that keeps sending data after an error or [DONE].
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
     }
 }
 
@@ -1687,7 +1748,7 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
  * @param {object} [options]
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  * @returns {void}
- * @throws {object} - response JSON
+ * @throws {Error} Quota error
  */
 function checkQuotaError(data, { quiet = false } = {}) {
     if (!data) {
@@ -1697,9 +1758,8 @@ function checkQuotaError(data, { quiet = false } = {}) {
     if (data.quota_error) {
         !quiet && renderTemplateAsync('quotaError').then((html) => Popup.show.text('Quota Error', html));
 
-        // this does not throw correctly (equiv to Error("[object Object]"))
-        // if trying to fix "[object Object]" displayed to users, start here
-        throw new Error(data);
+        const message = typeof data.error === 'string' ? data.error : data.error?.message;
+        throw new Error(message || data.message || t`Quota exceeded`);
     }
 }
 
@@ -1709,12 +1769,27 @@ function checkQuotaError(data, { quiet = false } = {}) {
  * @param {boolean?} [options.quiet=false] Suppress toast messages
  */
 function checkModerationError(data, { quiet = false } = {}) {
-    const moderationError = data?.error?.message?.includes('requires moderation');
+    const moderationError = typeof data?.error?.message === 'string' && data.error.message.includes('requires moderation');
     if (moderationError && !quiet) {
         const moderationReason = `Reasons: ${data?.error?.metadata?.reasons?.join(', ') ?? '(N/A)'}`;
         const flaggedText = data?.error?.metadata?.flagged_input ?? '(N/A)';
         toastr.info(flaggedText, moderationReason, { timeOut: 10000 });
     }
+}
+
+/**
+ * Reserve only the output budget the backend can request for this generation.
+ * @param {ChatCompletionSettings} [settings] Chat completion settings
+ * @param {string} [type] Generation type
+ * @param {string} [model] Requested model
+ * @param {number} [tokens] Override for the response length
+ * @returns {number} Effective output budget
+ */
+export function getChatCompletionResponseTokens(settings = oai_settings, type = 'normal', model = undefined, tokens = settings.openai_max_tokens) {
+    if ([chat_completion_sources.VERTEXAI, chat_completion_sources.MAKERSUITE].includes(settings.chat_completion_source)) {
+        return getGeminiOutputTokens(model ?? getChatCompletionModel(settings), settings.stream_openai && type !== 'quiet', tokens);
+    }
+    return tokens;
 }
 
 /**
@@ -2811,7 +2886,7 @@ export async function createGenerationParameters(settings, model, type, messages
         'frequency_penalty': Number(settings.freq_pen_openai),
         'presence_penalty': Number(settings.pres_pen_openai),
         'top_p': Number(settings.top_p_openai),
-        'max_tokens': settings.openai_max_tokens,
+        'max_tokens': getChatCompletionResponseTokens(settings, type, model),
         'stream': stream,
         'logit_bias': logit_bias,
         'stop': getCustomStoppingStrings(openai_max_stop_strings),
@@ -2912,9 +2987,11 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.use_sysprompt = settings.use_sysprompt;
         if (settings.chat_completion_source === chat_completion_sources.VERTEXAI) {
             generate_data.vertexai_auth_mode = settings.vertexai_auth_mode;
-            generate_data.vertexai_region = settings.vertexai_region;
+            generate_data.vertexai_region = getVertexRegion(settings, model);
             generate_data.vertexai_express_project_id = settings.vertexai_express_project_id;
             generate_data.vertexai_express_retry_429 = settings.vertexai_express_retry_429;
+            generate_data.vertexai_express_max_retries = settings.vertexai_express_max_retries;
+            generate_data.vertexai_express_max_wait_seconds = settings.vertexai_express_max_wait_seconds;
         }
     }
 
@@ -3137,58 +3214,74 @@ export async function createGenerationParameters(settings, model, type, messages
  * @param {string} type Request type (impersonate, quiet, continue, etc)
  * @param {ChatCompletionMessage[]} messages Array of chat completion messages
  * @param {AbortSignal?} signal Abort signal for request cancellation
- * @param {import('../script.js').AdditionalRequestOptions} options Additional request options
+ * @param {import('../script.js').AdditionalRequestOptions & {testConnection?: boolean}} options Additional request options
  * @returns {Promise<unknown>}
  * @throws {Error}
  */
-async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } = {}) {
-    // Provide default abort signal
-    if (!signal) {
-        signal = new AbortController().signal;
-    }
-
+async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, notificationId, testConnection = false } = {}) {
     const model = getChatCompletionModel(oai_settings);
     const { generate_data, stream, canMultiSwipe } = await createGenerationParameters(oai_settings, model, type, messages, { jsonSchema });
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
 
+    const configError = getVertexConfigurationError(generate_data);
+    if (configError) {
+        toastr.error(configError);
+        throw new Error(configError);
+    }
+
+    // A different tab can rotate the server's active key after this tab selects a project.
+    if (generate_data.chat_completion_source === chat_completion_sources.VERTEXAI && !generate_data.reverse_proxy) {
+        const key = generate_data.vertexai_auth_mode === 'full' ? SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT : SECRET_KEYS.VERTEXAI;
+        generate_data.secret_id ??= secret_state[key]?.find(secret => secret.active)?.id;
+    }
+
+    let retryId;
+    if (generate_data.chat_completion_source === chat_completion_sources.VERTEXAI && (generate_data.vertexai_auth_mode || 'express') === 'express') {
+        // Quiet tasks such as automatic summaries can have an internal signal but no user-facing stop button.
+        const interactive = type !== 'quiet' && Boolean(signal);
+        Object.assign(generate_data, vertexRetrySettings(generate_data, oai_settings, interactive));
+        if (testConnection) generate_data.vertexai_express_retry_429 = false;
+        if (interactive && generate_data.vertexai_express_retry_429) {
+            retryId = generate_data.vertexai_retry_id = uuidv4();
+        }
+    }
+
     const generate_url = '/api/backends/chat-completions/generate';
-    const response = await fetch(generate_url, {
+    const pending = fetch(generate_url, {
         method: 'POST',
         body: JSON.stringify(generate_data),
-        headers: getRequestHeaders({ isGeneration: type !== 'quiet' }),
+        headers: getRequestHeaders({ isGeneration: type !== 'quiet', notificationId }),
         signal: signal,
     });
+    const stopWatching = retryId && watchVertexRetry(retryId);
+    const response = await pending.finally(stopWatching);
 
     if (!response.ok) {
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
     if (stream) {
-        const eventStream = getEventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
+        const chatCompletionSource = generate_data.chat_completion_source;
+        const allowTools = allowsToolCalls(generate_data);
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const toolCalls = [];
+            const events = readGenerationStream(response, getEventSourceStream(), {
+                chatCompletionSource, signal,
+                hasToolCalls: () => allowTools && ToolManager.canPerformToolCalls(type) && ToolManager.hasToolCalls(toolCalls),
+            });
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData);
-                const parsed = JSON.parse(rawData);
-
+            for await (const parsed of events) {
                 if (canMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
                     const swipeIndex = parsed.choices[0].index - 1;
                     // FIXME: state.reasoning should be an array to support multi-swipe
-                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { overrideShowThoughts: false });
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + getStreamingReply(parsed, state, { chatCompletionSource, overrideShowThoughts: false });
                 } else {
-                    text += getStreamingReply(parsed, state);
+                    text += getStreamingReply(parsed, state, { chatCompletionSource });
                 }
 
-                ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
+                if (allowTools || !parsed?.candidates) ToolManager.parseToolCalls(toolCalls, parsed, state.toolSignatures);
 
                 yield { text, swipes: swipes, logprobs: parseChatCompletionLogprobs(parsed), toolCalls: toolCalls, state: state };
             }
@@ -3206,6 +3299,12 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
         }
 
         if (type !== 'quiet') {
+            const parts = data.responseContent?.parts;
+            if (Array.isArray(parts) && parts.some(part => part?.functionCall) && !allowsToolCalls(generate_data)) {
+                // A mixed reply can still be displayed without running unsolicited tools.
+                if (!parts.some(isVisibleGeminiPart)) throwCompletionError(t`The requested tool call could not be processed.`);
+                data.responseContent.parts = parts.filter(part => !part?.functionCall);
+            }
             const logprobs = parseChatCompletionLogprobs(data);
             // Delay is required to allow the active message to be updated to
             // the one we are generating (happens right after sendOpenAIRequest)
@@ -3235,21 +3334,28 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
         }
         return data?.delta?.text || '';
     } else if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(chat_completion_source)) {
-        const inlineData = data?.candidates?.[0]?.content?.parts?.filter(x => x.inlineData && !x.thought)?.map(x => x.inlineData) || [];
-        if (Array.isArray(inlineData) && inlineData.length > 0) {
-            state.images.push(...inlineData.map(x => `data:${x.mimeType};base64,${x.data}`).filter(isDataURL));
-        }
-        if (show_thoughts) {
-            state.reasoning += (data?.candidates?.[0]?.content?.parts?.filter(x => x.thought)?.map(x => x.text)?.[0] || '');
-        }
-        // Extract thought signatures from streaming chunks (typically in final chunk)
-        const parts = data?.candidates?.[0]?.content?.parts || [];
-        parts.forEach((part) => {
-            if (part.thoughtSignature && typeof part.text === 'string') {
-                state.signature = part.thoughtSignature;
+        const candidate = data?.candidates?.[0];
+        const content = candidate?.content ?? candidate?.output;
+        if (typeof content === 'string') return content;
+        const text = [];
+        const thoughts = [];
+        for (const part of content?.parts ?? []) {
+            if (part?.thought) {
+                if (show_thoughts && typeof part.text === 'string' && part.text) thoughts.push(part.text);
+                continue;
             }
-        });
-        return data?.candidates?.[0]?.content?.parts?.filter(x => !x.thought)?.map(x => x.text)?.[0] || '';
+            if (part?.inlineData) {
+                const image = `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+                if (isDataURL(image)) state.images.push(image);
+            }
+            if (typeof part?.text === 'string') {
+                // A final empty text part may carry the signature for the entire reply.
+                if (part.thoughtSignature) state.signature = part.thoughtSignature;
+                if (part.text) text.push(part.text);
+            }
+        }
+        if (thoughts.length) state.reasoning += thoughts.join('\n\n');
+        return text.join('\n\n');
     } else if (chat_completion_source === chat_completion_sources.COHERE) {
         return data?.delta?.message?.content?.text || data?.delta?.message?.tool_plan || '';
     } else if (chat_completion_source === chat_completion_sources.DEEPSEEK) {
@@ -4590,6 +4696,9 @@ export function getChatCompletionPreset(settings = oai_settings) {
     for (const [presetKey, [, settingsKey]] of Object.entries(settingsToUpdate)) {
         presetBody[presetKey] = settings[settingsKey];
     }
+    if (getGemini4Model(settings.vertexai_model)) {
+        presetBody.vertexai_region = getVertexRegion(settings);
+    }
     return structuredClone(presetBody);
 }
 
@@ -5066,7 +5175,8 @@ function onSettingsPresetChange() {
                 } else {
                     updateInput(selector, preset[key]);
                 }
-                oai_settings[setting] = preset[key];
+                // The region input updates either the shared setting or a model-specific one.
+                if (setting !== 'vertexai_region') oai_settings[setting] = preset[key];
             }
         }
 
@@ -5536,9 +5646,12 @@ async function onModelChange() {
     if ($(this).is('#model_vertexai_select')) {
         console.log('Vertex AI model changed to', value);
         oai_settings.vertexai_model = value;
-        if (getGemini4Model(value) && (!oai_settings.vertexai_region.trim() || oai_settings.vertexai_region.trim().toLowerCase() === default_settings.vertexai_region)) {
-            $('#vertexai_region').val('global').trigger('input');
+        const model = getGemini4Model(value);
+        const region = getVertexRegion(oai_settings);
+        if (model && oai_settings.vertexai_gemini4_regions?.[model] === undefined) {
+            oai_settings.vertexai_gemini4_regions = { ...oai_settings.vertexai_gemini4_regions, [model]: region };
         }
+        $('#vertexai_region').val(region);
     }
 
     if ($(this).is('#model_mistralai_select')) {
@@ -6042,6 +6155,7 @@ async function onNewPresetClick() {
 
 function onReverseProxyInput() {
     oai_settings.reverse_proxy = String($(this).val());
+    updateVertexConfiguration();
     $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy != '');
     saveSettingsDebounced();
 }
@@ -6084,7 +6198,7 @@ async function onConnectButtonClick(e) {
     }
 
     // Vertex AI Full version - use service account
-    if (oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full') {
+    if (oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full' && !oai_settings.reverse_proxy) {
         if (!secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT]) {
             toastr.error(t`Service Account JSON is required for Vertex AI full version. Please validate and save your Service Account JSON.`);
             return;
@@ -6184,17 +6298,24 @@ function toggleChatCompletionForms() {
 
 async function testApiConnection() {
     // Check if the previous request is still in progress
-    if (is_send_press) {
+    const button = $('#test_api_button');
+    if (is_send_press || button.attr('aria-busy') === 'true') {
         toastr.info(t`Please wait for the previous request to complete.`);
         return;
     }
 
+    const controller = new AbortController();
+    const isExpress = oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'express';
+    const timeout = isExpress ? setTimeout(() => controller.abort(), 30000) : undefined;
+    button.attr({ 'aria-busy': 'true', 'aria-disabled': 'true' }).addClass('disabled');
     try {
-        const reply = await sendOpenAIRequest('quiet', [{ 'role': 'user', 'content': 'Hi' }], new AbortController().signal);
-        console.log(reply);
+        await sendOpenAIRequest('quiet', [{ 'role': 'user', 'content': 'Hi' }], controller.signal, { testConnection: true });
         toastr.success(t`API connection successful!`);
     } catch (err) {
         toastr.error(t`Could not get a reply from API. Check your connection settings / API key and try again.`);
+    } finally {
+        clearTimeout(timeout);
+        button.removeAttr('aria-busy aria-disabled').removeClass('disabled');
     }
 }
 
@@ -6538,6 +6659,7 @@ function setProxyPreset(name, url, password) {
 
     $('#openai_reverse_proxy_name').val(name);
     oai_settings.reverse_proxy = url;
+    updateVertexConfiguration();
     $('#openai_reverse_proxy').val(oai_settings.reverse_proxy);
     oai_settings.proxy_password = password;
     $('#openai_proxy_access_key').val(oai_settings.proxy_password);
@@ -6591,6 +6713,7 @@ $('#delete_proxy').on('click', async function () {
 
         $('#openai_reverse_proxy_name').val(selected_proxy.name);
         oai_settings.reverse_proxy = selected_proxy.url;
+        updateVertexConfiguration();
         $('#openai_reverse_proxy').val(selected_proxy.url);
         oai_settings.proxy_password = selected_proxy.password;
         $('#openai_proxy_access_key').val(selected_proxy.password);
@@ -6628,6 +6751,7 @@ function runProxyCallback(_, value) {
 function onVertexAIAuthModeChange() {
     const authMode = String($(this).val());
     oai_settings.vertexai_auth_mode = authMode;
+    updateVertexConfiguration();
 
     $('#vertexai_form [data-mode]').each(function () {
         const mode = $(this).data('mode');
@@ -6756,7 +6880,68 @@ function updateVertexAIServiceAccountStatus(isValid = false, message = '') {
     }
 }
 
+/**
+ * Validate the final payload, including overrides made by presets or extensions.
+ * @param {object} data Chat completion request
+ * @returns {string} Localized message, or an empty string for valid settings
+ */
+export function getVertexConfigurationError(data) {
+    if (data.chat_completion_source !== chat_completion_sources.VERTEXAI || data.reverse_proxy || !getGemini4Model(data.model)) {
+        return '';
+    }
+    if ((data.vertexai_auth_mode || 'express') === 'express' && !String(data.vertexai_express_project_id ?? '').trim()) {
+        return t`Enter a Google Cloud Project ID or project number to use Gemini 4 in Vertex AI Express mode.`;
+    }
+    if (!GEMINI_4_REGIONS.includes(normalizeVertexRegion(data.model, data.vertexai_region))) {
+        return t`Choose global, us, or eu as the Vertex AI region for Gemini 4.`;
+    }
+    return '';
+}
+
+function updateVertexConfiguration() {
+    const { vertexai_model: model, vertexai_auth_mode: mode, vertexai_express_project_id: project, reverse_proxy: proxy } = oai_settings;
+    const direct = oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI && Boolean(getGemini4Model(model)) && !proxy;
+    const region = getVertexRegion(oai_settings);
+    const error = getVertexConfigurationError({ ...oai_settings, model, vertexai_region: region });
+    const needsProject = direct && mode === 'express';
+    $('#vertexai_project_hint').toggle(!proxy);
+    $('#vertexai_legacy_project_hint').prop('hidden', needsProject);
+    $('#vertexai_gemini4_project_hint').prop('hidden', !needsProject);
+    $('#vertexai_express_project_id').prop('required', needsProject).attr('aria-invalid', String(needsProject && !String(project).trim()));
+    $('#vertexai_region').attr('list', direct ? 'vertexai_gemini4_region_suggestions' : 'vertexai_region_suggestions')
+        .attr('aria-invalid', String(direct && !GEMINI_4_REGIONS.includes(region)));
+    $('#vertexai_configuration_error').text(error).prop('hidden', !error);
+}
+
+function updateGeminiControls() {
+    const google = [chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(oai_settings.chat_completion_source);
+    const model = google ? getGemini4Model(getChatCompletionModel()) : undefined;
+    const active = Boolean(model);
+    const samplers = $('#temp_openai, #temp_counter_openai, #top_p_openai, #top_p_counter_openai, #top_k_openai, #top_k_counter_openai');
+    if (active) {
+        samplers.filter(':enabled').attr('data-gemini-disabled', '').prop('disabled', true);
+    } else {
+        samplers.filter('[data-gemini-disabled]').removeAttr('data-gemini-disabled').prop('disabled', false);
+    }
+    $('#gemini4_sampling_hint, #gemini4_output_limit, #gemini4_effort').prop('hidden', !active);
+    $('#gemini_legacy_effort').prop('hidden', active);
+    const input = $('#openai_max_tokens');
+    if (active) {
+        const limit = getGemini4OutputLimit(model, oai_settings.stream_openai);
+        if (!input.attr('data-original-max')) input.attr('data-original-max', input.attr('max'));
+        input.attr('max', limit);
+        $('#gemini4_output_limit').text(t`Effective reply length is ${getChatCompletionResponseTokens()} tokens (limit ${limit}).`);
+        const level = getGemini4ThinkingLevel(model, oai_settings.reasoning_effort);
+        const display = level?.toUpperCase() ?? (model === 'gemini-4-neon' ? t`Model default (HIGH)` : t`Model default`);
+        $('#gemini4_effort').text(t`Effective thinking level is ${display}.`);
+    } else if (input.attr('data-original-max')) {
+        input.attr('max', input.attr('data-original-max')).removeAttr('data-original-max');
+    }
+}
+
 function updateFeatureSupportFlags() {
+    updateGeminiControls();
+    updateVertexConfiguration();
     const featureFlags = {
         openai_function_calling_supported: ToolManager.isToolCallingSupported(),
         openai_image_inlining_supported: isImageInliningSupported(),
@@ -6850,6 +7035,7 @@ export function initOpenAI() {
 
     $('#openai_max_tokens').on('input', function () {
         oai_settings.openai_max_tokens = Number($(this).val());
+        updateGeminiControls();
         calculateOpenRouterCost();
         calculateElectronHubCost();
         calculateChutesCost();
@@ -6858,6 +7044,7 @@ export function initOpenAI() {
 
     $('#stream_toggle').on('change', function () {
         oai_settings.stream_openai = !!$('#stream_toggle').prop('checked');
+        updateGeminiControls();
         saveSettingsDebounced();
     });
 
@@ -7196,6 +7383,7 @@ export function initOpenAI() {
 
     $('#openai_reasoning_effort').on('input', function () {
         oai_settings.reasoning_effort = String($(this).val());
+        updateGeminiControls();
         saveSettingsDebounced();
     });
 
@@ -7340,16 +7528,31 @@ export function initOpenAI() {
     $('#model_google_select').on('change', onModelChange);
     $('#model_vertexai_select').on('change', onModelChange);
     $('#vertexai_auth_mode').on('change', onVertexAIAuthModeChange);
-    $('#vertexai_region').on('input change', function () {
-        oai_settings.vertexai_region = String($(this).val()).trim().toLowerCase();
+    $('#vertexai_region').on('input change', function (event) {
+        const model = getGemini4Model(oai_settings.vertexai_model);
+        const region = String($(this).val()).trim().toLowerCase();
+        if (model) {
+            oai_settings.vertexai_gemini4_regions = { ...oai_settings.vertexai_gemini4_regions, [model]: normalizeVertexRegion(model, region) };
+        } else {
+            oai_settings.vertexai_region = region;
+        }
+        if (event.type === 'change') $(this).val(getVertexRegion(oai_settings));
+        updateVertexConfiguration();
         saveSettingsDebounced();
     });
     $('#vertexai_express_project_id').on('input change', function () {
         oai_settings.vertexai_express_project_id = String($(this).val()).trim();
+        updateVertexConfiguration();
         saveSettingsDebounced();
     });
     $('#vertexai_express_retry_429').on('input', function () {
         oai_settings.vertexai_express_retry_429 = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+    $('#vertexai_express_max_retries, #vertexai_express_max_wait_seconds').on('input change', function (event) {
+        const value = retryLimit($(this).val());
+        oai_settings[this.id] = value;
+        if (event.type === 'change') $(this).val(value);
         saveSettingsDebounced();
     });
     $('#zai_endpoint').on('input', function () {

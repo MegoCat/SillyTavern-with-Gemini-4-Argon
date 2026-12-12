@@ -8,8 +8,18 @@ async function setHidden(page, hidden) {
     }, hidden);
 }
 
-async function openSettingsDrawer(page, selector) {
+async function loadApp(page) {
     await testSetup.awaitST({ page });
+    // First-run onboarding removes the loader before controls and account settings are ready.
+    const onboarding = page.locator('dialog[open], .popup:popover-open').filter({ has: page.locator('.onboarding') });
+    const ready = page.locator('#background_pip_auto:enabled, #background_pip_status:not([hidden])');
+    await onboarding.or(ready).first().waitFor({ state: 'attached' });
+    if (await onboarding.count()) await onboarding.locator('.popup-button-ok').click();
+    await expect(ready).toBeAttached();
+}
+
+async function openSettingsDrawer(page, selector) {
+    await loadApp(page);
     const drawer = page.locator(selector);
     if (!await drawer.locator(':scope > .drawer-content').isVisible()) {
         await drawer.locator(':scope > .drawer-toggle').click();
@@ -17,8 +27,6 @@ async function openSettingsDrawer(page, selector) {
 }
 
 test.beforeEach(async ({ page }) => {
-    const onboarding = page.locator('dialog[open]').filter({ has: page.locator('.onboarding') });
-    await page.addLocatorHandler(onboarding, dialog => dialog.locator('.popup-button-ok').click());
     await page.route('**/api/settings/save', route => route.fulfill({ json: { ok: true } }));
 });
 
@@ -225,7 +233,8 @@ for (const { secure, reason } of [
         await openSettingsDrawer(page, '#user-settings-button');
         const controls = page.locator('[name="MiscellaneousToggles"] #background_pip_controls');
         await expect(controls).toBeVisible();
-        await expect(controls.getByRole('checkbox')).toBeDisabled();
+        await expect(controls.locator('#background_pip_auto')).toBeDisabled();
+        await expect(controls.locator('#background_pip_generation_only')).toBeDisabled();
         await expect(controls.getByRole('button')).toBeDisabled();
         const wandItem = page.locator('#extensionsMenu [data-open-background-pip]');
         await expect(page.locator('#pip_wand_container')).toHaveCSS('display', 'none');
@@ -252,7 +261,7 @@ test('opens PiP from the mobile wand menu without disturbing a draft', async ({ 
             active = this;
         };
     });
-    await testSetup.awaitST({ page });
+    await loadApp(page);
     const wand = page.locator('#extensionsMenuButton');
     const menu = page.locator('#extensionsMenu');
     const wandItem = menu.getByRole('button', { name: '画中画', exact: true });
@@ -273,6 +282,194 @@ test('opens PiP from the mobile wand menu without disturbing a draft', async ({ 
     await expect(menu).toBeHidden();
     expect(await page.evaluate(() => window.pipRequests)).toBe(2);
     await expect(input).toHaveValue('未发送的草稿');
+});
+
+async function beginGeneration(page) {
+    await page.evaluate(async () => {
+        const { beginGenerationStatus } = await import('/scripts/generation-status.js');
+        window.finishGeneration = beginGenerationStatus('gemini-4-neon', () => window.finishGeneration('cancelled'));
+    });
+}
+
+test('generation-only PiP honors legacy settings, shows live retry details and stops the request', async ({ page }) => {
+    await page.route('**/api/settings/get', async route => {
+        const response = await route.fetch();
+        const json = await response.json();
+        const settings = JSON.parse(json.settings);
+        settings.firstRun = true;
+        settings.accountStorage = { ...settings.accountStorage, autoPictureInPicture: 'false' };
+        json.settings = JSON.stringify(settings);
+        await route.fulfill({ response, json });
+    });
+    await page.addInitScript(() => {
+        localStorage.setItem('language', 'zh-cn');
+        const pip = {
+            window: null,
+            async requestWindow() {
+                this.window = Object.assign(new EventTarget(), {
+                    document: document.implementation.createHTMLDocument(),
+                    close: () => { this.window = null; },
+                });
+                return this.window;
+            },
+        };
+        Object.defineProperty(window, 'documentPictureInPicture', { value: pip });
+    });
+    await openSettingsDrawer(page, '#user-settings-button');
+    const automatic = page.locator('#background_pip_auto');
+    const limited = page.locator('#background_pip_generation_only');
+    await expect(automatic).not.toBeChecked();
+    await expect(limited).toBeDisabled();
+    await automatic.check();
+    await limited.check();
+    await setHidden(page, true);
+    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
+    await beginGeneration(page);
+    const panel = await page.evaluateHandle(() => window.documentPictureInPicture.window.document.body);
+    expect(await panel.evaluate(el => el.querySelector('strong').textContent)).toBe('gemini-4-neon');
+    await page.evaluate(async () => {
+        const { updateGenerationRetry } = await import('/scripts/generation-status.js');
+        updateGenerationRetry({ count: 2, startedAt: Date.now(), retryAt: Date.now() + 10000 });
+    });
+    expect(await panel.evaluate(el => el.querySelector('small').textContent)).toMatch(/HTTP 429 ×2 · \d+ 秒后重试/);
+    await expect.poll(() => panel.evaluate(el => el.querySelector('time').textContent)).not.toBe('00:00');
+    await panel.evaluate(el => el.querySelector('button').click());
+    expect(await page.evaluate(() => window.documentPictureInPicture.window)).toBeNull();
+    await setHidden(page, false);
+    await page.locator('#background_pip_open').click();
+    await beginGeneration(page);
+    await page.evaluate(() => window.finishGeneration('completed'));
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.querySelector('[role="status"]').textContent)).toBe('回复已就绪');
+    expect(await page.evaluate(() => window.documentPictureInPicture.window.document.querySelector('button').hidden)).toBe(true);
+});
+
+test('reloads a failed video, distinguishes a media error, and replaces a stale native PiP session', async ({ page }) => {
+    let requests = 0;
+    await page.route('**/img/picture-in-picture.mp4', route => ++requests <= 2
+        ? route.fulfill({ status: 503, body: '' })
+        : route.continue());
+    await page.addInitScript(() => {
+        localStorage.setItem('language', 'zh-cn');
+        let active;
+        window.openedVideos = [];
+        Object.defineProperty(window, 'documentPictureInPicture', { value: undefined });
+        Object.defineProperty(document, 'pictureInPictureEnabled', { value: true });
+        Object.defineProperty(document, 'pictureInPictureElement', { get: () => active });
+        HTMLVideoElement.prototype.requestPictureInPicture = async function () {
+            if (active !== this) window.openedVideos.push(this);
+            active = this;
+        };
+    });
+    await openSettingsDrawer(page, '#user-settings-button');
+    const video = page.locator('video[src="/img/picture-in-picture.mp4"]');
+    await expect.poll(() => video.evaluate(el => Boolean(el.error))).toBe(true);
+    const button = page.locator('#background_pip_open');
+    await button.click();
+    await expect(page.locator('.toast-warning')).toContainText('画中画视频加载失败');
+    await button.click();
+    await expect.poll(() => page.evaluate(() => window.openedVideos.length)).toBe(1);
+    await setHidden(page, true);
+    await video.evaluate(el => {
+        el.pause();
+        el.dispatchEvent(new Event('leavepictureinpicture'));
+    });
+    await setHidden(page, false);
+    await button.click();
+    await expect.poll(() => page.evaluate(() => window.openedVideos.length)).toBe(2);
+    await expect(video).toHaveCount(1);
+    expect(await page.evaluate(() => !window.openedVideos[0].isConnected && document.pictureInPictureElement === window.openedVideos[1])).toBe(true);
+});
+
+test('silent audio waits for generation, stops between requests and respects the system pause action', async ({ page }) => {
+    await page.addInitScript(() => {
+        localStorage.setItem('language', 'zh-cn');
+        Object.defineProperty(navigator, 'mediaSession', { value: {
+            setActionHandler(action, callback) {
+                if (action === 'pause') this.pause = callback;
+            },
+        } });
+    });
+    await openSettingsDrawer(page, '#user-settings-button');
+    await page.locator('#silent_audio_generation_only').check();
+    await page.locator('#user-settings-button > .drawer-toggle').click();
+    await page.locator('#extensionsMenuButton').click();
+    const button = page.locator('#wand_silent_audio');
+    const audio = page.locator('#silent_audio_player');
+    const indicator = page.locator('#wand_silent_audio_status');
+    await button.click();
+    await expect(indicator).toHaveText('等待生成');
+    await expect(audio).toHaveJSProperty('paused', true);
+    await beginGeneration(page);
+    await expect(indicator).toHaveText('播放中');
+    await expect(audio).toHaveJSProperty('paused', false);
+    await page.evaluate(() => window.finishGeneration('completed'));
+    await expect(indicator).toHaveText('等待生成');
+    await expect(audio).toHaveJSProperty('paused', true);
+    await beginGeneration(page);
+    await expect(indicator).toHaveText('播放中');
+    await page.evaluate(() => navigator.mediaSession.pause());
+    await expect(indicator).toHaveText('已暂停');
+    await expect(button).toHaveAttribute('aria-pressed', 'false');
+    await page.evaluate(() => window.finishGeneration('cancelled'));
+    await beginGeneration(page);
+    await expect(audio).toHaveJSProperty('paused', true);
+    await expect(indicator).toHaveText('已暂停');
+});
+
+test('silent audio recovers after a failed load and an interruption, but a wand stop cancels recovery', async ({ page }) => {
+    await page.route('**/sounds/silence-loop.mp3', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
+    await page.addInitScript(() => localStorage.setItem('language', 'zh-cn'));
+    await loadApp(page);
+    const wand = page.locator('#extensionsMenuButton');
+    const button = page.locator('#wand_silent_audio');
+    const audio = page.locator('#silent_audio_player');
+    const indicator = page.locator('#wand_silent_audio_status');
+    await wand.click();
+    await button.click();
+    await expect(indicator).toHaveText('已中断');
+    await wand.click();
+    await button.click();
+    await expect(indicator).toHaveText('播放中');
+    await audio.evaluate(el => el.pause());
+    await expect(indicator).toHaveText('已中断');
+    await expect(indicator).toHaveText('播放中');
+    await audio.evaluate(el => el.pause());
+    await expect(button).toContainText('恢复播放静音音频');
+    await wand.click();
+    await button.click();
+    await expect(indicator).toHaveText('播放中');
+    await page.clock.install();
+    await audio.evaluate(el => el.pause());
+    await expect(indicator).toHaveText('已中断');
+    await button.evaluate(el => el.click());
+    await page.clock.fastForward(1000);
+    await expect(indicator).toHaveText('关闭');
+    await expect(audio).toHaveJSProperty('paused', true);
+});
+
+test('silent audio retries a blocked background recovery on foreground return', async ({ page }) => {
+    await page.addInitScript(() => {
+        localStorage.setItem('language', 'zh-cn');
+        const play = HTMLAudioElement.prototype.play;
+        HTMLAudioElement.prototype.play = function () {
+            if (this.id === 'silent_audio_player' && document.hidden) {
+                window.backgroundPlayBlocked = true;
+                return Promise.reject(new DOMException('Click required', 'NotAllowedError'));
+            }
+            return play.call(this);
+        };
+    });
+    await loadApp(page);
+    await page.locator('#extensionsMenuButton').click();
+    await page.locator('#wand_silent_audio').click();
+    const indicator = page.locator('#wand_silent_audio_status');
+    await expect(indicator).toHaveText('播放中');
+    await setHidden(page, true);
+    await page.locator('#silent_audio_player').evaluate(el => el.pause());
+    await expect.poll(() => page.evaluate(() => window.backgroundPlayBlocked)).toBe(true);
+    await expect(indicator).toHaveText('已中断');
+    await setHidden(page, false);
+    await expect(indicator).toHaveText('播放中');
 });
 
 test('a stale discovery response cannot load the retired recovery panel', async ({ page }) => {

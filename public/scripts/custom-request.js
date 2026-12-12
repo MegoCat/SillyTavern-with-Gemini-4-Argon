@@ -3,8 +3,11 @@ import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequest
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
 import { extractReasoningFromData } from './reasoning.js';
 import { formatInstructModeChat, formatInstructModePrompt, getInstructStoppingSequences } from './instruct-mode.js';
-import { getStreamingReply, tryParseStreamingError, createGenerationParameters, settingsToUpdate, oai_settings, chat_completion_sources } from './openai.js';
+import { getStreamingReply, tryParseStreamingError, readGenerationStream, createGenerationParameters, settingsToUpdate, oai_settings, chat_completion_sources, getVertexConfigurationError } from './openai.js';
+import { getVertexAuthModeForSecret } from './secrets.js';
+import { getGeminiOutputTokens, getVertexRegion, normalizeVertexRegion } from './util/gemini.js';
 import EventSourceStream from './sse-stream.js';
+import { vertexRetrySettings } from './vertex-retry.js';
 
 // #region Type Definitions
 /**
@@ -159,22 +162,12 @@ export class TextCompletionService {
             throw new Error(`Got response status ${response.status}`);
         }
 
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
+        const events = readGenerationStream(response, new EventSourceStream(), { quiet: true, signal });
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const state = { reasoning: '' };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                if (value.data === '[DONE]') return;
-
-                tryParseStreamingError(response, value.data, { quiet: true });
-
-                let data = JSON.parse(value.data);
-
+            for await (const data of events) {
                 if (data?.choices?.[0]?.index > 0) {
                     const swipeIndex = data.choices[0].index - 1;
                     swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.choices[0].text;
@@ -460,8 +453,17 @@ export class ChatCompletionService {
      * @throws {Error}
      */
     static async sendRequest(data, extractData = true, signal = null) {
-        if (data.chat_completion_source === chat_completion_sources.VERTEXAI && data.vertexai_express_retry_429 === undefined) {
-            data = { ...data, vertexai_express_retry_429: oai_settings.vertexai_express_retry_429 };
+        if (data.chat_completion_source === chat_completion_sources.VERTEXAI) {
+            data = {
+                ...data,
+                vertexai_auth_mode: data.vertexai_auth_mode ?? getVertexAuthModeForSecret(data.secret_id) ?? oai_settings.vertexai_auth_mode,
+                vertexai_region: normalizeVertexRegion(data.model, data.vertexai_region ?? getVertexRegion(oai_settings, data.model)),
+                vertexai_express_project_id: data.vertexai_express_project_id ?? oai_settings.vertexai_express_project_id,
+                ...vertexRetrySettings(data, oai_settings, Boolean(signal)),
+                max_tokens: getGeminiOutputTokens(data.model, Boolean(data.stream), data.max_tokens),
+            };
+            const error = getVertexConfigurationError(data);
+            if (error) throw new Error(error);
         }
         const response = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
@@ -485,7 +487,7 @@ export class ChatCompletionService {
                 content: extractMessageFromData(json, this.TYPE),
                 reasoning: extractReasoningFromData(json, {
                     mainApi: this.TYPE,
-                    textGenType: data.chat_completion_source,
+                    chatCompletionSource: data.chat_completion_source,
                     ignoreShowThoughts: true,
                 }),
             };
@@ -503,23 +505,15 @@ export class ChatCompletionService {
             throw new Error(`Got response status ${response.status}`);
         }
 
-        const eventStream = new EventSourceStream();
-        response.body.pipeThrough(eventStream);
-        const reader = eventStream.readable.getReader();
+        const chatCompletionSource = data.chat_completion_source;
+        const events = readGenerationStream(response, new EventSourceStream(), { chatCompletionSource, quiet: true, signal });
         return async function* streamData() {
             let text = '';
             const swipes = [];
             const state = { reasoning: '', images: [], signature: '', toolSignatures: {} };
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) return;
-                const rawData = value.data;
-                if (rawData === '[DONE]') return;
-                tryParseStreamingError(response, rawData, { quiet: true });
-                const parsed = JSON.parse(rawData);
-
+            for await (const parsed of events) {
                 const reply = getStreamingReply(parsed, state, {
-                    chatCompletionSource: data.chat_completion_source,
+                    chatCompletionSource,
                     overrideShowThoughts: true,
                 });
                 if (Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0) {
@@ -595,16 +589,27 @@ export class ChatCompletionService {
         }
 
         // Ensure api-url is properly applied for all sources that accept it
-        ['custom_url', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint', 'pollinations_endpoint'].forEach(field => {
+        ['custom_url', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint', 'pollinations_endpoint'].forEach(field => {
             // The order is: connection profile => CC preset => CC settings
             overridePayload[field] = overridePayload[field] || settings[field] || oai_settings[field];
         });
+
+        if ((overridePayload.chat_completion_source ?? settings.chat_completion_source) === chat_completion_sources.VERTEXAI) {
+            settings.chat_completion_source = chat_completion_sources.VERTEXAI;
+            overridePayload.vertexai_region ??= preset.vertexai_region ?? getVertexRegion(settings, overridePayload.model);
+            overridePayload.vertexai_auth_mode ??= getVertexAuthModeForSecret(overridePayload.secret_id) ?? settings.vertexai_auth_mode;
+        }
 
         // Convert from settings to generation payload
         const data = await createGenerationParameters(settings, overridePayload.model, 'quiet', overridePayload.messages);
         const payload = data.generate_data;
 
-        // apply overrides
-        return this.createRequestData({ ...payload, ...overridePayload });
+        const request = this.createRequestData({ ...payload, ...overridePayload });
+        if ([chat_completion_sources.VERTEXAI, chat_completion_sources.MAKERSUITE].includes(request.chat_completion_source)) {
+            // The quiet conversion above uses the non-streaming limit. Apply the final
+            // request's limit to the original budget so streaming can use the full preset.
+            request.max_tokens = getGeminiOutputTokens(request.model, Boolean(request.stream), overridePayload.max_tokens ?? settings.openai_max_tokens);
+        }
+        return request;
     }
 }

@@ -9,7 +9,6 @@ import {
     setOnlineStatus,
 } from '../script.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
-import { delay } from './utils.js';
 import { isMobile } from './RossAscends-mods.js';
 import { autoSelectInstructPreset } from './instruct-mode.js';
 import { t } from './i18n.js';
@@ -68,16 +67,26 @@ async function getModels(force) {
  * Gets the status of a Horde task.
  * @param {string} taskId Task ID
  * @param {HeadersInit} headers Request headers for this generation
+ * @param {AbortSignal} signal User cancellation
+ * @param {boolean} lastPoll Whether an unfinished task will time out
  * @returns {Promise<Object>} Task status
  */
-async function getTaskStatus(taskId, headers) {
+async function getTaskStatus(taskId, headers, signal, lastPoll) {
     const response = await fetch('/api/horde/task-status', {
         method: 'POST',
         headers,
-        body: JSON.stringify({ taskId }),
+        signal,
+        body: JSON.stringify({ taskId, lastPoll }),
     });
 
     if (!response.ok) {
+        // No task remains to cancel if Horde already removed it or returned
+        // a terminal result without usable text.
+        if (response.status === 404 || response.status === 410) return { faulted: true };
+        if (response.status === 502) {
+            const data = await response.json().catch(() => null);
+            if (data?.done === true && data.faulted === true) return data;
+        }
         throw new Error(`Failed to get task status: ${response.statusText}`);
     }
 
@@ -91,6 +100,7 @@ async function getTaskStatus(taskId, headers) {
 async function cancelTask(taskId) {
     const response = await fetch('/api/horde/cancel-task', {
         method: 'POST',
+        keepalive: true,
         headers: getRequestHeaders(),
         body: JSON.stringify({ taskId }),
     });
@@ -98,6 +108,20 @@ async function cancelTask(taskId) {
     if (!response.ok) {
         throw new Error(`Failed to cancel task: ${response.statusText}`);
     }
+}
+
+/** Wake the polling loop immediately if the user stops between requests. */
+function waitForNextPoll(signal) {
+    return new Promise(resolve => {
+        if (signal.aborted) return resolve();
+        const timer = setTimeout(finish, CHECK_INTERVAL);
+        signal.addEventListener('abort', finish, { once: true });
+        function finish() {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+        }
+    });
 }
 
 /**
@@ -198,10 +222,11 @@ function setContextSizePreview() {
  * @param signal
  * @param reportProgress
  * @param {boolean} [isGeneration] Whether this is a user-visible generation
+ * @param {string} [notificationId] Identifier shared by all polls for the same turn
  * @returns {Promise<{text: *, workerName: string}>}
  * @throws {Error}
  */
-export async function generateHorde(prompt, params, signal, reportProgress, isGeneration = false) {
+export async function generateHorde(prompt, params, signal, reportProgress, isGeneration = false, notificationId = undefined) {
     validateHordeModel();
     delete params.prompt;
 
@@ -220,10 +245,10 @@ export async function generateHorde(prompt, params, signal, reportProgress, isGe
         'models': horde_settings.models,
     };
 
-    const headers = getRequestHeaders({ isGeneration });
     const response = await fetch('/api/horde/generate-text', {
         method: 'POST',
-        headers,
+        signal,
+        headers: getRequestHeaders({ isGeneration, notificationId }),
         body: JSON.stringify(payload),
     });
 
@@ -234,57 +259,57 @@ export async function generateHorde(prompt, params, signal, reportProgress, isGe
 
     const responseJson = await response.json();
 
-    if (responseJson.error) {
+    if (responseJson.error || !responseJson.id) {
         const reason = responseJson.error?.message || 'Unknown error';
         toastr.error(reason, 'Horde generation failed');
         throw new Error(`Horde generation failed: ${reason}`);
     }
 
     const taskId = responseJson.id;
-    let queue_position_first = null;
+    let firstPosition = null;
     console.log(`Horde task id = ${taskId}`);
 
-    for (let retryNumber = 0; retryNumber < MAX_RETRIES; retryNumber++) {
-        if (signal.aborted) {
-            cancelTask(taskId);
-            throw new Error('Request aborted');
+    let terminalStatus;
+    try {
+        for (let retryNumber = 0; retryNumber < MAX_RETRIES; retryNumber++) {
+            const lastPoll = retryNumber === MAX_RETRIES - 1;
+            signal.throwIfAborted();
+            const status = await getTaskStatus(taskId, getRequestHeaders({ isGeneration, notificationId }), signal, lastPoll);
+            if (status.faulted === true || status.is_possible === false || status.done) {
+                terminalStatus = status;
+                break;
+            }
+
+            if (!firstPosition) {
+                firstPosition = status.queue_position;
+                reportProgress && setGenerationProgress(0);
+            } else if (status.queue_position >= 0) {
+                const progress = Math.round(100 - (status.queue_position / firstPosition * 100));
+                reportProgress && setGenerationProgress(progress);
+            }
+            if (!lastPoll) await waitForNextPoll(signal);
         }
-
-        const statusCheckJson = await getTaskStatus(taskId, headers);
-        console.log(statusCheckJson);
-
-        if (statusCheckJson.faulted === true) {
-            toastr.error('Horde request faulted. Please try again.');
-            throw new Error('Horde generation failed: Faulted');
-        }
-
-        if (statusCheckJson.is_possible === false) {
-            toastr.error('There are no Horde workers that are able to generate text with your request. Please change the parameters or try again later.');
-            throw new Error('Horde generation failed: Unsatisfiable request');
-        }
-
-        if (statusCheckJson.done && Array.isArray(statusCheckJson.generations) && statusCheckJson.generations.length) {
-            reportProgress && setGenerationProgress(100);
-            const generatedText = statusCheckJson.generations[0].text;
-            const WorkerName = statusCheckJson.generations[0].worker_name;
-            const WorkerModel = statusCheckJson.generations[0].model;
-            console.log(generatedText);
-            console.log(`Generated by Horde Worker: ${WorkerName} [${WorkerModel}]`);
-            return { text: generatedText, workerName: `Generated by Horde worker: ${WorkerName} [${WorkerModel}]` };
-        } else if (!queue_position_first) {
-            queue_position_first = statusCheckJson.queue_position;
-            reportProgress && setGenerationProgress(0);
-        } else if (statusCheckJson.queue_position >= 0) {
-            let queue_position = statusCheckJson.queue_position;
-            const progress = Math.round(100 - (queue_position / queue_position_first * 100));
-            reportProgress && setGenerationProgress(progress);
-        }
-
-        await delay(CHECK_INTERVAL);
+    } finally {
+        // A stopped request, failed status check or timeout can leave a queued job.
+        if (!terminalStatus) cancelTask(taskId).catch(console.warn);
     }
 
-    await callGenericPopup(t`Horde request timed out. Try again`, POPUP_TYPE.TEXT);
-    throw new Error('Horde timeout');
+    if (!terminalStatus) {
+        await callGenericPopup(t`Horde request timed out. Try again`, POPUP_TYPE.TEXT);
+        throw new Error('Horde timeout');
+    }
+    if (terminalStatus.faulted === true) {
+        toastr.error('Horde request faulted. Please try again.');
+        throw new Error('Horde generation failed: Faulted');
+    }
+    if (terminalStatus.is_possible === false) {
+        toastr.error('There are no Horde workers that are able to generate text with your request. Please change the parameters or try again later.');
+        throw new Error('Horde generation failed: Unsatisfiable request');
+    }
+
+    reportProgress && setGenerationProgress(100);
+    const { text, worker_name, model } = terminalStatus.generations[0];
+    return { text, workerName: `Generated by Horde worker: ${worker_name} [${model}]` };
 }
 
 

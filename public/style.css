@@ -1144,6 +1144,25 @@ body .panelControlBar {
     display: none;
 }
 
+#background_pip_controls label[for="background_pip_generation_only"] {
+    padding-inline-start: 1.25em;
+}
+
+#wand_silent_audio_status {
+    margin-inline-start: auto;
+    font-size: 0.75em;
+    align-self: center;
+}
+
+#extensionsMenu #wand_silent_audio {
+    max-width: calc(100vw - 24px);
+    width: 100%;
+}
+
+#extensionsMenu #wand_silent_audio[aria-pressed="true"] {
+    opacity: 1;
+}
+
 #extensionsMenu .wand-menu-button {
     border: 0;
     background: transparent;
@@ -1226,6 +1245,21 @@ body .panelControlBar {
 .mes q:after {
     content: '';
 
+}
+
+.generation_interrupted {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5em;
+    padding: 0.4em 0;
+    color: var(--SmartThemeQuoteColor);
+    font-size: 0.9em;
+}
+
+.mes:not(.last_mes) .generation_interrupted button,
+body[data-generating] .generation_interrupted button {
+    display: none;
 }
 
 .last_mes {
@@ -1586,6 +1620,35 @@ button {
     font-family: var(--mainFontFamily), sans-serif;
     font-size: var(--mainFontSize);
     color: var(--SmartThemeBodyColor);
+}
+
+#vertexai_express_config:has(#vertexai_express_retry_429:not(:checked)) #vertexai_retry_limits {
+    display: none;
+}
+
+#vertexai_retry_limits label {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+}
+
+.vertex_retry_status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    padding: 4px 8px;
+    gap: 6px;
+    white-space: normal;
+    font-variant-numeric: tabular-nums;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}
+
+.vertex_retry_status .menu_button {
+    margin: 0;
+    white-space: nowrap;
 }
 
 #send_textarea {

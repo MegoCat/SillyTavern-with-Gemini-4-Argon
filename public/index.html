@@ -649,7 +649,8 @@
                                         Max Response Length (tokens)
                                     </div>
                                     <div class="wide100p">
-                                        <input type="number" id="openai_max_tokens" name="openai_max_tokens" class="text_pole" min="1" max="128000" step="1">
+                                        <input type="number" id="openai_max_tokens" name="openai_max_tokens" class="text_pole" min="1" max="128000" step="1" aria-describedby="gemini4_output_limit">
+                                        <small id="gemini4_output_limit" hidden></small>
                                     </div>
                                 </div>
                                 <div class="range-block" data-source="openai,custom,xai,aimlapi,moonshot,azure_openai">
@@ -697,6 +698,7 @@
                                         </span>
                                     </div>
                                 </div>
+                                <small id="gemini4_sampling_hint" data-i18n="Gemini 4 ignores temperature, Top K and Top P. Your settings are preserved for other models." hidden>Gemini 4 ignores temperature, Top K and Top P. Your settings are preserved for other models.</small>
                                 <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,moonshot,fireworks,cometapi,azure_openai,zai,workers_ai">
                                     <div class="range-block-title" data-i18n="Temperature">
                                         Temperature
@@ -2182,16 +2184,15 @@
                                                 Selects an effort level on adaptive-thinking models. On older Claude models, it allocates a portion of the response length to thinking. Auto does not request thinking.
                                             </div>
                                             <div class="toggle-description justifyLeft marginBot5" data-source="makersuite,vertexai">
-                                                <span data-i18n="On Gemini 4 Neon, Minimum and Low use LOW, Maximum uses XHIGH, and Auto uses the model default (HIGH).">
-                                                    On Gemini 4 Neon, Minimum and Low use LOW, Maximum uses XHIGH, and Auto uses the model default (HIGH).
-                                                </span>
-                                                <br>
-                                                <span data-i18n="Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.">
-                                                    Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.
-                                                </span>
-                                                <br>
-                                                <span data-i18n="Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.">
-                                                    Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.
+                                                <span id="gemini4_effort" role="status" hidden></span>
+                                                <span id="gemini_legacy_effort">
+                                                    <span data-i18n="Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.">
+                                                        Sets a dynamic reasoning depth level for thinking (Flash 3/Pro 3). High and low are supported by both, minimal and medium are Flash 3 only. Auto lets the model decide.
+                                                    </span>
+                                                    <br>
+                                                    <span data-i18n="Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.">
+                                                        Allocates a portion of the response length for thinking (Flash 2.5/Pro 2.5) (min: 0/128 tokens, low: 10%, medium: 25%, high: 50%, max: 24576/32768 tokens). Auto lets the model decide.
+                                                    </span>
                                                 </span>
                                             </div>
                                         </div>
@@ -3411,22 +3412,34 @@
                                         <span data-i18n="Project ID">Project ID:</span>
                                     </label>
                                     <div class="flex-container">
-                                        <input id="vertexai_express_project_id" name="vertexai_express_project_id" class="text_pole flex1" value="" type="text" autocomplete="off" placeholder="Enter your Project ID">
+                                        <input id="vertexai_express_project_id" name="vertexai_express_project_id" class="text_pole flex1" value="" type="text" autocomplete="off" placeholder="Enter your Project ID or project number" data-i18n="[placeholder]Enter your Project ID or project number" aria-describedby="vertexai_configuration_error">
                                     </div>
-                                    <div class="toggle-description widthUnset justifyLeft marginBot5">
-                                        <small data-i18n="Enter your Google Cloud Project ID or project number to apply the selected region explicitly. Without it, Express mode uses an implicit project and location.">
+                                    <div id="vertexai_project_hint" class="toggle-description widthUnset justifyLeft marginBot5">
+                                        <small id="vertexai_legacy_project_hint" data-i18n="Enter your Google Cloud Project ID or project number to apply the selected region explicitly. Without it, Express mode uses an implicit project and location.">
                                             Enter your Google Cloud Project ID or project number to apply the selected region explicitly. Without it, Express mode uses an implicit project and location.
                                         </small>
-                                        <br>
-                                        <small data-i18n="For Gemini 4 Argon, Carbon, and Neon, Project ID is required. Use global (recommended), us, or eu for Region.">
+                                        <small id="vertexai_gemini4_project_hint" data-i18n="For Gemini 4 Argon, Carbon, and Neon, Project ID is required. Use global (recommended), us, or eu for Region." hidden>
                                             For Gemini 4 Argon, Carbon, and Neon, Project ID is required. Use global (recommended), us, or eu for Region.
                                         </small>
                                     </div>
                                 </div>
-                                <label for="vertexai_express_retry_429" class="checkbox_label marginTopBot5" title="Wait 5–10 seconds between retries. Stop generation to cancel." data-i18n="[title]Wait 5–10 seconds between retries. Stop generation to cancel.">
+                                <label for="vertexai_express_retry_429" class="checkbox_label marginTopBot5">
                                     <input id="vertexai_express_retry_429" type="checkbox" />
                                     <span data-i18n="Automatically retry on rate limits (HTTP 429)">Automatically retry on rate limits (HTTP 429)</span>
                                 </label>
+                                <div id="vertexai_retry_limits">
+                                    <div class="flex-container">
+                                        <label class="flex1">
+                                            <small data-i18n="Max retries">Max retries</small>
+                                            <input id="vertexai_express_max_retries" class="text_pole" type="number" min="0" step="1" value="0" aria-describedby="vertexai_retry_hint">
+                                        </label>
+                                        <label class="flex1">
+                                            <small data-i18n="Max total wait (seconds)">Max total wait (seconds)</small>
+                                            <input id="vertexai_express_max_wait_seconds" class="text_pole" type="number" min="0" step="1" value="0" aria-describedby="vertexai_retry_hint">
+                                        </label>
+                                    </div>
+                                    <small id="vertexai_retry_hint" class="toggle-description widthUnset" data-i18n="0 means unlimited. Only time between attempts counts. Wait 5–10 seconds unless the server sends Retry-After.">0 means unlimited. Only time between attempts counts. Wait 5–10 seconds unless the server sends Retry-After.</small>
+                                </div>
                             </div>
 
                             <!-- Full Version Configuration -->
@@ -3468,8 +3481,14 @@
                                         <span class="fa-solid fa-circle-question note-link-span"></span>
                                     </a>
                                 </label>
-                                <input id="vertexai_region" name="vertexai_region" class="text_pole flex1" value="us-central1" type="text" autocomplete="off" placeholder="e.g., global, us-central1, europe-west1, asia-northeast1" list="vertexai_region_suggestions">
+                                <input id="vertexai_region" name="vertexai_region" class="text_pole flex1" value="us-central1" type="text" autocomplete="off" placeholder="Enter or select a region" data-i18n="[placeholder]Enter or select a region" list="vertexai_region_suggestions" aria-describedby="vertexai_configuration_error">
+                                <small id="vertexai_configuration_error" class="warning" role="status" hidden></small>
 
+                                <datalist id="vertexai_gemini4_region_suggestions">
+                                    <option value="global">global</option>
+                                    <option value="us">us</option>
+                                    <option value="eu">eu</option>
+                                </datalist>
                                 <datalist id="vertexai_region_suggestions">
                                     <option value="global">global</option>
                                     <option value="us">us</option>
@@ -5300,16 +5319,31 @@
                                 <input id="termux_notifications" type="checkbox" />
                                 <small data-i18n="Termux reply notifications">Termux reply notifications</small>
                             </label>
+                            <label for="termux_background_only" class="checkbox_label indent20p">
+                                <input id="termux_background_only" type="checkbox" disabled>
+                                <small data-i18n="Only notify when this tab is in the background">Only notify when this tab is in the background</small>
+                            </label>
+                            <button id="termux_test_notification" class="menu_button whitespacenowrap" type="button">
+                                <small data-i18n="Test Termux notification">Test Termux notification</small>
+                            </button>
                             <div id="background_pip_controls">
                                 <label for="background_pip_auto" class="checkbox_label">
                                     <input id="background_pip_auto" type="checkbox" aria-describedby="background_pip_status" disabled>
                                     <small data-i18n="Open Picture-in-Picture when switching away">Open Picture-in-Picture when switching away</small>
+                                </label>
+                                <label for="background_pip_generation_only" class="checkbox_label">
+                                    <input id="background_pip_generation_only" type="checkbox" disabled>
+                                    <small data-i18n="Limit automatic Picture-in-Picture to generation">Limit automatic Picture-in-Picture to generation</small>
                                 </label>
                                 <button id="background_pip_open" type="button" class="menu_button whitespacenowrap" data-open-background-pip aria-describedby="background_pip_status" disabled>
                                     <small data-i18n="Open Picture-in-Picture now">Open Picture-in-Picture now</small>
                                 </button>
                                 <small id="background_pip_status" role="status" hidden></small>
                             </div>
+                            <label for="silent_audio_generation_only" class="checkbox_label">
+                                <input id="silent_audio_generation_only" type="checkbox">
+                                <small data-i18n="Play silent audio only during generation when enabled from the wand menu">Play silent audio only during generation when enabled from the wand menu</small>
+                            </label>
                             <label class="checkbox_label" for="relaxed_api_urls" title="Reduce the formatting requirements on API URLs." data-i18n="[title]Reduce the formatting requirements on API URLs">
                                 <input id="relaxed_api_urls" type="checkbox" />
                                 <small data-i18n="Relaxed API URLS">Relaxed API URLs</small>
